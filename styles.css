@@ -244,3 +244,4 @@ label.inline { font-size: 11px; color: var(--muted); }
 .cfgmsg { font-size: 12px; min-height: 16px; }
 .cfgmsg.ok { color: #15803d; }
 .cfgmsg.err { color: #b91c1c; }
+.btn.icon { width: 34px; padding: 0; font-size: 15px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }

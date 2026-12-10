@@ -1454,7 +1454,6 @@ $('#btnSync').onclick = async () => {
     status('同步失败：' + (e.message || e), 'err');
   }
 };
-$('#btnReload').onclick = () => reload();
 $('#btnNew').onclick = createNew;
 const btnCfg = $('#btnCfg');
 if (btnCfg) btnCfg.onclick = () => openSettings(false);
