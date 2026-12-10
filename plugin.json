@@ -2,7 +2,7 @@
   "pluginName": "密码库",
   "description": "在 uTools 里查看、编辑 Vaultwarden / Bitwarden 密码库，改动即时同步到服务端",
   "author": "zhao-heng-sheng",
-  "homepage": "https://github.com/zhao-heng-sheng/utools-vault",
+  "homepage": "https://github.com/zhao-heng-sheng/utools-bitwarden",
   "version": "1.0.0",
   "main": "index.html",
   "logo": "logo.png",
