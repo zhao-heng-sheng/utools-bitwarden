@@ -37,6 +37,7 @@ const DEFAULTS = {
   cliPath: '',
   caPath: '',
   rememberPassword: true,
+  theme: 'system',
 };
 
 function writeCache(items, folders) {
@@ -403,6 +404,7 @@ const apiSurface = {
       email: s.email,
       clientId: s.clientId,
       rememberPassword: !!s.rememberPassword,
+      theme: s.theme || 'system',
       hasPassword: !!s.masterPassword,
       hasApiKey: !!(s.clientId && s.clientSecret),
       cliPath: s.cliPath,

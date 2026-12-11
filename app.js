@@ -493,6 +493,25 @@ async function moveItemToFolder(id, folderId) {
   }
 }
 
+/* ---------- 主题 ---------- */
+const THEME_MEDIA = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+function resolveTheme(pref) {
+  if (pref === 'light' || pref === 'dark') return pref;
+  return THEME_MEDIA && THEME_MEDIA.matches ? 'dark' : 'light';
+}
+function applyTheme(pref) {
+  const forced = /[?&]theme=(light|dark)/.exec(location.search);
+  const mode = forced ? forced[1] : resolveTheme(pref || (window.vault.settings().theme || 'system'));
+  document.documentElement.dataset.theme = mode;
+  return mode;
+}
+if (THEME_MEDIA && THEME_MEDIA.addEventListener) {
+  THEME_MEDIA.addEventListener('change', () => {
+    const pref = (window.vault.settings().theme || 'system');
+    if (pref === 'system') applyTheme('system');
+  });
+}
+
 /* ---------- 设置 / 首次运行向导 ---------- */
 function openSettings(firstRun) {
   const s = window.vault.settings();
@@ -532,6 +551,18 @@ function openSettings(firstRun) {
   remRow.appendChild(el('span', null, '在本机记住主密码（明文写入 ~/.utools-vault/settings.json，权限 600）'));
   dlg.appendChild(remRow);
 
+  const themeSel = el('select', 'grow');
+  [['system', '跟随系统'], ['light', '浅色（亮）'], ['dark', '深色（暗）']].forEach(([v, t]) => {
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = t;
+    if ((s.theme || 'system') === v) o.selected = true;
+    themeSel.appendChild(o);
+  });
+  themeSel.onchange = () => applyTheme(themeSel.value);
+  const themeField = field('主题', themeSel, '默认跟随系统外观，也可以强制浅色或深色');
+  themeField.style.minWidth = '160px';
+
   const cliWrap = el('div', 'cfgfle');
   const cliI = inp('留空自动探测', s.cliPath);
   const probe = el('button', 'btn', '自动探测');
@@ -568,6 +599,7 @@ function openSettings(firstRun) {
       serverUrl: urlI.value.trim().replace(/\/+$/, ''),
       email: emailI.value.trim(),
       rememberPassword: !!rememberI.checked,
+    theme: themeSel.value || 'system',
       cliPath: cliI.value.trim(),
       caPath: caI.value.trim(),
     };
@@ -637,6 +669,7 @@ function paintFromCache() {
 }
 
 async function boot() {
+  applyTheme();
   initSplitters();
   focusSearch();
   const s = window.vault.settings();
