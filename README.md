@@ -26,7 +26,7 @@
 
 在 uTools 插件应用市场搜索「bitwarden密码库」安装（发布后可用）。
 
-也可以直接下载 [Releases](https://github.com/zhao-heng-sheng/utools-bitwarden/releases) 里的 `bitwarden-vault-1.0.1.upxs`，拖进 uTools 窗口即可安装。
+也可以直接下载 [Releases](https://github.com/zhao-heng-sheng/utools-bitwarden/releases) 里的 `bitwarden-vault-1.0.4.upxs`，拖进 uTools 窗口即可安装。
 
 ### 方式二：开发模式
 
@@ -50,7 +50,7 @@
 
 ```powershell
 npm install -g @bitwarden/cli
-# 或从 https://github.com/bitwarden/clients/releases 下载 bw-windows-*.zip 解压
+# 或从 https://github.com/bitwarden/cli/releases 下载 bw-windows-*.zip 解压
 ```
 
 也可以把 `bw.exe` 放到 `%USERPROFILE%\.utools-vault\bin\bw.exe`，插件会优先用它。
@@ -133,3 +133,25 @@ bw serve  127.0.0.1:1808x  ◀──  bw unlock --passwordenv 拿 88 位会话
    ▼
 你的 Vaultwarden / Bitwarden 服务端
 ```
+
+## 更新日志
+
+**1.0.4**（2026-12-11）
+- 新机器一键装：设置里「运行环境 → 自动下载」，直接拉官方 Go 版 bw（约 21 MB，不依赖 Node），下载→解压→校验版本与 serve 全自动，直连失败切 ghproxy 镜像。
+- 首次向导把「安装 Bitwarden CLI」提到第一步，检测不到 bw 时不再只报错。
+- 新增「信任此证书」：把自建服务的 CA 写进当前用户根证书区（免管理员），解决 Go 版 CLI 只认系统证书池的问题。
+- 安装逻辑抽到 `lib/installer.js`，向导与设置页共用。
+
+**1.0.3**（2026-12-11）
+- 主题切换：跟随系统 / 浅色 / 深色。
+- 顶栏精简为「新建 ↻ ⚙」。
+- 下拉框自绘样式；修复设置弹窗过高时底部按钮被挤出。
+- 列表渲染与搜索优化，千条级库不再卡顿。
+
+**1.0.2**（2026-12-11）
+- 条目右键新增收藏 / 取消收藏。
+- 列宽可拖动，分组与条目支持拖拽排序与右键增删改。
+- 保存后自动同步服务端。
+
+**1.0.1**（2026-12-10）
+- 首个公开版本：三栏浏览、全字段编辑、保存即同步、TOTP 查看。
