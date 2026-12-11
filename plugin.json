@@ -1,0 +1,26 @@
+{
+  "pluginName": "bitwarden密码库",
+  "description": "面向自建 Bitwarden / Vaultwarden：查看和编辑密码库全部字段，保存即同步回服务端",
+  "author": "zhao-heng-sheng",
+  "version": "1.0.5",
+  "main": "index.html",
+  "logo": "logo.png",
+  "preload": "preload.js",
+  "features": [
+    {
+      "code": "vault",
+      "explain": "自建 Bitwarden / Vaultwarden 密码库：三栏浏览、全字段编辑、保存即同步",
+      "cmds": [
+        "bitwarden密码库",
+        "密码库",
+        "bwv",
+        "mima"
+      ]
+    }
+  ],
+  "pluginSetting": {
+    "single": true,
+    "height": 640
+  },
+  "homepage": "https://github.com/zhao-heng-sheng/utools-bitwarden"
+}

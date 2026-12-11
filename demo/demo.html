@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>密码库</title>
+  <link rel="stylesheet" href="../styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <input id="q" class="search" type="text" placeholder="搜索标题 / 用户名 / 网址 / 备注 / 自定义字段（↑↓ 选择）" autocomplete="off" />
+      <button id="btnNew" class="btn">新建</button>
+      <button id="btnSync" class="btn icon" title="从服务端同步（拉取其他设备上的改动）">↻</button>
+      <button id="btnCfg" class="btn icon" title="设置">⚙</button>
+      <span id="hint" class="hint"></span>
+    </header>
+
+    <main class="layout">
+      <aside class="filters" id="filters"></aside>
+      <div class="splitter" id="sp1" title="拖动调整宽度，双击复位"></div>
+      <section class="listwrap">
+        <div class="listhead"><span id="listCount">—</span></div>
+        <div class="list" id="list"></div>
+      </section>
+      <div class="splitter" id="sp2" title="拖动调整宽度，双击复位"></div>
+      <section class="detail" id="detail">
+        <div class="empty">选择左侧条目查看全部字段</div>
+      </section>
+    </main>
+
+    <footer class="statusbar"><span id="status">就绪</span></footer>
+  </div>
+  <script src="demo-data.js"></script>
+  <script src="demo-mock.js"></script>
+  <script src="../js/base.js"></script>
+  <script src="../js/util.js"></script>
+  <script src="../js/store.js"></script>
+  <script src="../js/ui.js"></script>
+  <script src="../js/settings.js"></script>
+  <script src="../app.js"></script>
+  <script>
+    // 离线预览：自动选中第一条，便于看详情页布局
+    setTimeout(function () {
+      var r = document.querySelector('#list .row');
+      if (r) r.click();
+    }, 1200);
+    if (location.hash === '#settings') setTimeout(function () { window.__vaultUI.openSettings(true); }, 500);
+  </script>
+</body>
+</html>
