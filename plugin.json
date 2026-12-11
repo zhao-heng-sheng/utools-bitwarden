@@ -11,10 +11,23 @@
       "code": "vault",
       "explain": "自建 Bitwarden / Vaultwarden 密码库：三栏浏览、全字段编辑、保存即同步",
       "cmds": [
-        "bitwarden密码库",
         "密码库",
-        "bwv",
-        "mima"
+        "bwv"
+      ]
+    },
+    {
+      "code": "add",
+      "explain": "在密码库里新建一条登录密码",
+      "cmds": [
+        "添加密码"
+      ]
+    },
+    {
+      "code": "gen",
+      "explain": "生成一条 20 位随机密码并复制到剪贴板",
+      "cmds": [
+        "生成密码",
+        "随机密码"
       ]
     }
   ],

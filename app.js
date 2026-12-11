@@ -1153,7 +1153,24 @@ try {
     // uTools 进入插件时会把「唤起用的关键字」当 payload 传进来（点卡片打开就是插件名），
     // 那不是用户想搜的词，直接忽略，避免搜索框莫名出现「bitwarden密码库」
     const SELF_WORDS = ['bitwarden密码库', '密码库', 'bwv', 'mima', 'bitwarden', 'vault'];
-    window.utools.onPluginEnter(({ type, payload }) => {
+    window.utools.onPluginEnter(({ code, type, payload }) => {
+      // 「添加密码」命令：直接给一张空表单，省一次点击
+      if (code === 'add') {
+        createNew();
+        focusSearch();
+        return;
+      }
+      // 「生成密码」命令：生成一条 20 位随机密码，直接进剪贴板
+      if (code === 'gen') {
+        const pw = genPassword(20, true);
+        try {
+          if (window.utools && window.utools.copyText) window.utools.copyText(pw);
+          else if (navigator.clipboard) navigator.clipboard.writeText(pw);
+        } catch (_) {}
+        status('已生成 20 位随机密码并复制到剪贴板', 'ok');
+        focusSearch();
+        return;
+      }
       focusSearch();
       const p = String(payload || '').trim();
       if (type === 'text' && p && !SELF_WORDS.includes(p.toLowerCase())) {
