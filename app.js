@@ -1539,11 +1539,15 @@ window.__vaultUI = { openSettings, reload };
 // 每次进入插件都把焦点放回搜索框；带文本进入时直接当关键词搜
 try {
   if (window.utools && window.utools.onPluginEnter) {
+    // uTools 进入插件时会把「唤起用的关键字」当 payload 传进来（点卡片打开就是插件名），
+    // 那不是用户想搜的词，直接忽略，避免搜索框莫名出现「bitwarden密码库」
+    const SELF_WORDS = ['bitwarden密码库', '密码库', 'bwv', 'mima', 'bitwarden', 'vault'];
     window.utools.onPluginEnter(({ type, payload }) => {
       focusSearch();
-      if (type === 'text' && payload) {
+      const p = String(payload || '').trim();
+      if (type === 'text' && p && !SELF_WORDS.includes(p.toLowerCase())) {
         const q = $('#q');
-        if (q) { q.value = String(payload); renderList(); }
+        if (q) { q.value = p; renderList(); }
       }
     });
   }
