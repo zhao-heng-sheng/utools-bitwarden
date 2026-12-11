@@ -14,6 +14,8 @@ const os = require('node:os');
 const HOME = os.homedir();
 const DATA_DIR = path.join(HOME, '.utools-vault');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
+const RUNTIME_FILE = path.join(DATA_DIR, 'runtime.json');
 const MANAGED_BIN = path.join(DATA_DIR, 'bin', 'bw.exe');
 
 const HOST = '127.0.0.1';
@@ -36,6 +38,40 @@ const DEFAULTS = {
   caPath: '',
   rememberPassword: true,
 };
+
+function writeCache(items, folders) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(CACHE_FILE, JSON.stringify({ savedAt: Date.now(), items, folders }), 'utf8');
+  } catch (_) {}
+}
+
+function readRuntime() {
+  try {
+    return JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8').replace(/^\uFEFF/, '')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeRuntime(patch) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const next = Object.assign({}, readRuntime(), patch || {});
+    fs.writeFileSync(RUNTIME_FILE, JSON.stringify(next), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(RUNTIME_FILE, 0o600); } catch (_) {}
+  } catch (_) {}
+}
+
+function readCache() {
+  try {
+    const obj = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (!obj || !Array.isArray(obj.items)) return null;
+    return { items: obj.items, folders: Array.isArray(obj.folders) ? obj.folders : [], savedAt: obj.savedAt || 0 };
+  } catch (_) {
+    return null;
+  }
+}
 
 function readSettings() {
   try {
@@ -143,7 +179,13 @@ async function unlock(force) {
   if (!pwd) throw new Error('还没有配置主密码，请先在「设置」里填写。');
 
   if (s.serverUrl) {
-    try { await cli(['config', 'server', s.serverUrl]); } catch (_) {}
+    const rt = readRuntime();
+    if (rt.lastServer !== s.serverUrl) {
+      try {
+        await cli(['config', 'server', s.serverUrl]);
+        writeRuntime({ lastServer: s.serverUrl });
+      } catch (_) {}
+    }
   }
   const doUnlock = async () =>
     (await cli(['unlock', '--passwordenv', 'BW_PASSWORD', '--raw'], { BW_PASSWORD: pwd })).trim();
@@ -164,6 +206,7 @@ async function unlock(force) {
   }
   if (!session) throw new Error('解锁返回空会话');
   sessionAt = Date.now();
+  writeRuntime({ token: session, tokenAt: sessionAt, serverUrl: s.serverUrl });
   return session;
 }
 
@@ -219,34 +262,91 @@ function killTree(child) {
   try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (_) {}
 }
 
-async function ensureServe(force) {
-  if (!force && serve && serve.child && !serve.child.killed) return serve.port;
-  const token = await unlock(force);
+async function killStaleServe(rt) {
+  try {
+    if (!rt || !rt.pid) return;
+    if (!(await tcpBusy(rt.port || 0))) return;
+    spawn('taskkill', ['/PID', String(rt.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    await new Promise((r) => setTimeout(r, 300));
+  } catch (_) {}
+}
 
-  // 已有实例可复用（同一会话密钥才拿得到 200）
-  for (const port of PORTS) {
-    if (await waitReady(port, token, 400)) return (serve = { port, child: serve ? serve.child : null, token }).port;
-  }
-
-  let lastErr = null;
-  for (const port of PORTS) {
+async function spawnServe(order, token, rt) {
+  await killStaleServe(rt);
+  for (const port of order) {
     if (await tcpBusy(port)) continue;
     const child = spawn(cliPath(), ['serve', '--port', String(port), '--hostname', HOST], {
       env: cliEnv({ BW_SESSION: token }),
       stdio: 'ignore',
       windowsHide: true,
-      detached: false,
+      detached: true,
     });
-    child.on('exit', () => { if (serve && serve.child === child) serve = null; });
-    child.on('error', (e) => (lastErr = e));
+    try { child.unref(); } catch (_) {}
+    child.on('exit', () => {
+      if (serve && serve.child === child) serve = null;
+    });
     if (await waitReady(port, token, 15000)) {
       serve = { port, child, token };
+      writeRuntime({ port, pid: child.pid, token, tokenAt: sessionAt || Date.now() });
       return port;
     }
     killTree(child);
-    lastErr = new Error('bw serve 在端口 ' + port + ' 未就绪');
   }
-  throw lastErr || new Error('bw serve 启动失败（端口都被占用）');
+  return 0;
+}
+
+async function ensureServe(force) {
+  if (!force && serve && serve.child && !serve.child.killed) return serve.port;
+
+  const rt = readRuntime();
+  const s = readSettings();
+  const fresh = !!(
+    rt.token &&
+    rt.tokenAt &&
+    Date.now() - rt.tokenAt < 10 * 3600 * 1000 &&
+    (!rt.serverUrl || rt.serverUrl === s.serverUrl)
+  );
+
+  // 端口按「上次成功的优先」
+  const order = [];
+  if (rt.port && PORTS.indexOf(rt.port) >= 0) order.push(rt.port);
+  PORTS.forEach((x) => {
+    if (order.indexOf(x) < 0) order.push(x);
+  });
+
+  if (!force && !session && fresh) {
+    session = rt.token;
+    sessionAt = rt.tokenAt;
+  }
+
+  // 1) 会话还新鲜：先找活着的 serve，找到就直接用（最理想，0 次 CLI 调用）
+  if (!force && session) {
+    for (const port of order) {
+      if (await waitReady(port, session, 500)) {
+        writeRuntime({ port });
+        serve = { port, child: serve ? serve.child : null, token: session };
+        return port;
+      }
+    }
+    // 2) 没有活着的 serve，但会话还能用 → 直接拿它起一个，省掉 unlock
+    const reused = await spawnServe(order, session, rt);
+    if (reused) return reused;
+    session = null;
+    sessionAt = 0;
+  }
+
+  // 3) 兜底：重新解锁
+  const token = await unlock(force);
+  for (const port of order) {
+    if (await waitReady(port, token, 400)) {
+      writeRuntime({ port, token, tokenAt: sessionAt });
+      serve = { port, child: serve ? serve.child : null, token };
+      return port;
+    }
+  }
+  const port = await spawnServe(order, token, rt);
+  if (port) return port;
+  throw new Error('bw serve 启动失败（端口都被占用）');
 }
 
 async function api(method, urlPath, body, retried) {
@@ -356,7 +456,12 @@ const apiSurface = {
     const t0 = Date.now();
     const items = unwrap(await api('GET', '/list/object/items')) || [];
     const folders = unwrap(await api('GET', '/list/object/folders')) || [];
+    writeCache(items, folders);
     return { items, folders, ms: Date.now() - t0 };
+  },
+
+  cached() {
+    return readCache();
   },
 
   async getItem(id) {
@@ -408,8 +513,12 @@ const apiSurface = {
 
 window.vault = apiSurface;
 
+// 退到后台不杀 bw serve，下次打开只需渲染即可秒开；只有 uTools 退出才清理
 try {
   if (window.utools && window.utools.onPluginOut) {
-    window.utools.onPluginOut(() => apiSurface.dispose());
+    window.utools.onPluginOut(() => { /* 保留 bw serve：下次打开直接命中，秒开 */ });
+  }
+  if (window.utools && window.utools.onExit) {
+    window.utools.onExit(() => apiSurface.dispose());
   }
 } catch (_) {}

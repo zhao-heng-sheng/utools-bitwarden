@@ -577,7 +577,7 @@ function openSettings(firstRun) {
     if (r.ok) {
       msg.className = 'cfgmsg ok';
       msg.textContent = `连接成功（${r.ms} ms）` + (r.status && r.status.userEmail ? '，账号 ' + r.status.userEmail : '');
-      setTimeout(async () => { close(); await reload(true); }, 600);
+      setTimeout(async () => { close(); await reload(true); focusSearch(); }, 600);
     } else {
       msg.className = 'cfgmsg err';
       msg.textContent = '连接失败：' + (r.message || '未知错误');
@@ -587,8 +587,41 @@ function openSettings(firstRun) {
 }
 
 /* ---------- 加载 ---------- */
+function focusSearch() {
+  const q = $('#q');
+  if (!q) return;
+  requestAnimationFrame(() => { try { q.focus(); q.select(); } catch (_) {} });
+}
+
+function agoText(ts) {
+  if (!ts) return '未知时间';
+  const d = Math.max(0, Date.now() - ts);
+  if (d < 60000) return '刚刚';
+  if (d < 3600000) return Math.floor(d / 60000) + ' 分钟前';
+  if (d < 86400000) return Math.floor(d / 3600000) + ' 小时前';
+  return Math.floor(d / 86400000) + ' 天前';
+}
+
+function paintFromCache() {
+  try {
+    const c = window.vault.cached && window.vault.cached();
+    if (!c || !c.items || !c.items.length) return false;
+    state.items = c.items.filter((i) => !i.deletedDate);
+    invalidateBase();
+    state.folders = c.folders || [];
+    applyFolderOrder();
+    renderFilters();
+    renderList();
+    status(`已从本地缓存载入 ${state.items.length} 条（${agoText(c.savedAt)}），正在刷新…`);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function boot() {
   initSplitters();
+  focusSearch();
   const s = window.vault.settings();
   if (!s.cliExists) status('未找到 Bitwarden CLI，点右上「设置」指定 bw.exe', 'err');
   if (!s.configured) {
@@ -596,15 +629,17 @@ async function boot() {
     openSettings(true);
     return;
   }
+  paintFromCache();
   await reload(true);
 }
 
 async function reload(initial) {
-  status('正在解锁并读取…');
+  if (!initial || !state.items.length) status('正在解锁并读取…');
   const t0 = Date.now();
   try {
     const data = await window.vault.listAll();
     state.items = (data.items || []).filter((i) => !i.deletedDate);
+    invalidateBase();
     state.folders = data.folders || [];
     applyFolderOrder();
     status(`已载入 ${state.items.length} 条 · ${state.folders.length} 个分组 · ${Date.now() - t0} ms`, 'ok');
@@ -811,14 +846,23 @@ function matches(item, kw) {
   return hay.includes(k);
 }
 
+function baseList() {
+  if (!state.base) {
+    state.base = state.items.slice().sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh-CN'));
+  }
+  return state.base;
+}
+
+function invalidateBase() {
+  state.base = null;
+}
+
 function currentItems() {
-  let list = state.items.slice();
+  let list = baseList().slice();
   if (state.typeFilter === 'fav') list = list.filter((i) => i.favorite);
   else if (state.typeFilter === 'type') list = list.filter((i) => i.type === state.typeFilterValue);
   else if (state.typeFilter === 'folder') list = list.filter((i) => (i.folderId || '') === state.folderFilter);
   if (state.kw) list = list.filter((i) => matches(i, state.kw));
-  // 基础顺序按名称，之后套用本机记下的手动顺序与置顶
-  list.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh-CN'));
   return applyItemOrder(list);
 }
 
@@ -835,112 +879,138 @@ function subtitle(item) {
   return (item.notes || '').split('\n')[0].slice(0, 46) || '安全笔记';
 }
 
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+function rowOf(ev) {
+  const t = ev.target && ev.target.closest ? ev.target.closest('#list .row') : null;
+  return t && t.dataset.id ? t : null;
+}
+
+/* 列表用一次性 innerHTML 渲染 + 事件委托，1184 条也只有几十毫秒，不再每条挂 6 个监听 */
+function bindListEvents(box) {
+  if (box.dataset.bound === '1') return;
+  box.dataset.bound = '1';
+  let dragId = null;
+
+  box.addEventListener('click', (ev) => {
+    const row = rowOf(ev);
+    if (row) selectItem(row.dataset.id);
+  });
+
+  box.addEventListener('dragstart', (ev) => {
+    const row = rowOf(ev);
+    if (!row) return;
+    dragId = row.dataset.id;
+    try {
+      ev.dataTransfer.setData('application/x-vault-item', dragId);
+      ev.dataTransfer.setData('text/plain', dragId);
+      ev.dataTransfer.effectAllowed = 'move';
+    } catch (_) {}
+    row.classList.add('dragging');
+  });
+
+  box.addEventListener('dragend', (ev) => {
+    const row = rowOf(ev);
+    if (row) row.classList.remove('dragging');
+    clearDropHint();
+    dragId = null;
+  });
+
+  box.addEventListener('dragover', (ev) => {
+    const types = Array.prototype.slice.call((ev.dataTransfer && ev.dataTransfer.types) || []);
+    if (types.indexOf('application/x-vault-item') < 0) return;
+    const row = rowOf(ev);
+    if (!row) return;
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    const r = row.getBoundingClientRect();
+    const after = ev.clientY > r.top + r.height / 2;
+    clearDropHint();
+    row.classList.add(after ? 'drop-after' : 'drop-before');
+  });
+
+  box.addEventListener('dragleave', (ev) => {
+    const row = rowOf(ev);
+    if (row) row.classList.remove('drop-before', 'drop-after');
+  });
+
+  box.addEventListener('drop', (ev) => {
+    const row = rowOf(ev);
+    if (!row) return;
+    let moveId = dragId;
+    try {
+      moveId = ev.dataTransfer.getData('application/x-vault-item') || dragId;
+    } catch (_) {}
+    if (!moveId) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const r = row.getBoundingClientRect();
+    const after = ev.clientY > r.top + r.height / 2;
+    clearDropHint();
+    reorderItem(moveId, row.dataset.id, after);
+  });
+
+  box.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    const row = rowOf(ev);
+    if (!row) {
+      showCtx(ev.clientX, ev.clientY, [{ label: '新建条目…', run: createNew }]);
+      return;
+    }
+    const item = (state.items || []).find((x) => x.id === row.dataset.id);
+    if (!item) return;
+    const pinned = isPinned(item.id);
+    const list = currentItems();
+    const at = list.findIndex((x) => x.id === item.id);
+    showCtx(ev.clientX, ev.clientY, [
+      {
+        label: '复制密码',
+        disabled: !(item.login && item.login.password),
+        run: () => copy(item.login.password, '密码'),
+      },
+      {
+        label: pinned ? '取消置顶' : '置顶',
+        run: () => {
+          setPinned(item.id, !pinned);
+          renderList();
+          status(pinned ? '已取消置顶' : `已置顶「${item.name || '未命名'}」`, 'ok');
+        },
+      },
+      { label: '上移一位', disabled: at <= 0, run: () => moveItemBy(item.id, -1) },
+      { label: '下移一位', disabled: at >= list.length - 1, run: () => moveItemBy(item.id, 1) },
+      { label: '新建条目…', run: createNew },
+      { label: '删除', danger: true, run: () => deleteItemById(item.id) },
+    ]);
+  });
+}
+
 function renderList() {
   const box = $('#list');
   const list = currentItems();
-  box.innerHTML = '';
   $('#listCount').textContent = `${list.length} 条`;
-  // 二级栏空白处右键 = 新建条目
-  if (!box.dataset.ctxBound) {
-    box.dataset.ctxBound = '1';
-    box.addEventListener('contextmenu', (ev) => {
-      if (ev.target && ev.target.closest && ev.target.closest('.row')) return;
-      ev.preventDefault();
-      showCtx(ev.clientX, ev.clientY, [{ label: '新建条目…', run: createNew }]);
-    });
+  bindListEvents(box);
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">没有匹配的条目</div>';
+    return;
   }
-  list.forEach((item) => {
-    const row = el('div', 'row' + (item.id === state.selId ? ' active' : ''));
-    if (item.favorite) row.classList.add('fav');
-    row.draggable = true;
-    row.dataset.id = item.id;
-    row.addEventListener('dragstart', (e) => {
-      e.dataTransfer.setData('application/x-vault-item', item.id);
-      e.dataTransfer.setData('text/plain', item.id);
-      e.dataTransfer.effectAllowed = 'move';
-      row.classList.add('dragging');
-    });
-    row.addEventListener('dragend', () => {
-      row.classList.remove('dragging');
-      clearDropHint();
-    });
-    // 拖到另一条上 = 调整顺序（拖到左边分组上仍然是改分组）
-    row.addEventListener('dragover', (e) => {
-      const types = Array.prototype.slice.call(e.dataTransfer.types || []);
-      if (types.indexOf('application/x-vault-item') < 0) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      const r = row.getBoundingClientRect();
-      const after = e.clientY > r.top + r.height / 2;
-      clearDropHint();
-      row.classList.add(after ? 'drop-after' : 'drop-before');
-    });
-    row.addEventListener('dragleave', () => row.classList.remove('drop-before', 'drop-after'));
-    row.addEventListener('drop', (e) => {
-      const moveId = e.dataTransfer.getData('application/x-vault-item');
-      if (!moveId) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const r = row.getBoundingClientRect();
-      const after = e.clientY > r.top + r.height / 2;
-      clearDropHint();
-      reorderItem(moveId, item.id, after);
-    });
-    row.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const pinned = isPinned(item.id);
-      const at = list.findIndex((x) => x.id === item.id);
-      showCtx(e.clientX, e.clientY, [
-        {
-          label: '复制密码',
-          disabled: !(item.login && item.login.password),
-          run: () => copy(item.login.password, '密码'),
-        },
-        {
-          label: pinned ? '取消置顶' : '置顶',
-          run: () => {
-            setPinned(item.id, !pinned);
-            renderList();
-            status(pinned ? '已取消置顶' : `已置顶「${item.name || '未命名'}」`, 'ok');
-          },
-        },
-        {
-          label: '上移一位',
-          disabled: at <= 0,
-          run: () => moveItemBy(item.id, -1),
-        },
-        {
-          label: '下移一位',
-          disabled: at >= list.length - 1,
-          run: () => moveItemBy(item.id, 1),
-        },
-        {
-          label: '新建条目…',
-          run: createNew,
-        },
-        {
-          label: '删除',
-          danger: true,
-          run: () => deleteItemById(item.id),
-        },
-      ]);
-    });
-    const icon = el('div', 'ic');
-    icon.textContent = item.type === 2 ? '▤' : item.type === 3 ? '▥' : item.type === 4 ? '☺' : '●';
-    const mid = el('div', 'mid');
-    const t = el('div', 't', item.name || '(未命名)');
-    const s = el('div', 's', subtitle(item));
-    mid.appendChild(t);
-    mid.appendChild(s);
-    row.appendChild(icon);
-    row.appendChild(mid);
-    if (isPinned(item.id)) row.appendChild(el('div', 'pin', '📌'));
-    if (item.favorite) row.appendChild(el('div', 'star', '★'));
-    row.onclick = () => selectItem(item.id);
-    box.appendChild(row);
-  });
-  if (!list.length) box.appendChild(el('div', 'empty', '没有匹配的条目'));
+  const html = list
+    .map((item) => {
+      const icon = item.type === 2 ? '▤' : item.type === 3 ? '▥' : item.type === 4 ? '☺' : '●';
+      const cls =
+        'row' + (item.id === state.selId ? ' active' : '') + (item.favorite ? ' fav' : '');
+      return (
+        `<div class="${cls}" draggable="true" data-id="${esc(item.id)}">` +
+        `<div class="ic">${icon}</div>` +
+        `<div class="mid"><div class="t">${esc(item.name || '(未命名)')}</div><div class="s">${esc(subtitle(item))}</div></div>` +
+        (isPinned(item.id) ? '<div class="pin">📌</div>' : '') +
+        (item.favorite ? '<div class="star">★</div>' : '') +
+        '</div>'
+      );
+    })
+    .join('');
+  box.innerHTML = html;
 }
 
 /* ---------- 右侧详情 ---------- */
@@ -1465,5 +1535,18 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.__vaultUI = { openSettings, reload };
+
+// 每次进入插件都把焦点放回搜索框；带文本进入时直接当关键词搜
+try {
+  if (window.utools && window.utools.onPluginEnter) {
+    window.utools.onPluginEnter(({ type, payload }) => {
+      focusSearch();
+      if (type === 'text' && payload) {
+        const q = $('#q');
+        if (q) { q.value = String(payload); renderList(); }
+      }
+    });
+  }
+} catch (_) {}
 
 boot();
