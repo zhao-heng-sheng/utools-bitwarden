@@ -1154,10 +1154,9 @@ try {
     // 那不是用户想搜的词，直接忽略，避免搜索框莫名出现「bitwarden密码库」
     const SELF_WORDS = ['bitwarden密码库', '密码库', 'bwv', 'mima', 'bitwarden', 'vault'];
     window.utools.onPluginEnter(({ code, type, payload }) => {
-      // 「添加密码」命令：直接给一张空表单，省一次点击
+      // 「添加密码」命令：直接给一张空表单，省一次点击（焦点交给表单第一个输入框，不要再抢回搜索框）
       if (code === 'add') {
         createNew();
-        focusSearch();
         return;
       }
       // 「生成密码」命令：生成一条 20 位随机密码，直接进剪贴板

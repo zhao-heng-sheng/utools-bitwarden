@@ -117,10 +117,11 @@ walk(ROOT, []).forEach((p) => {
 
 const traces = ['zhaohs', '10.126.126', '1787600886', 'workbuddy', '.bitwarden-utools', 'nas-local', 'DX4600', 'console.log@'];
 const SELF = path.resolve(__filename);
+const SELF_TEXT = fs.readFileSync(SELF, 'utf8');
 const scanList = Array.from(new Set(textFiles.concat(jsFiles).map((p) => path.resolve(p))));
 scanList.forEach((p) => {
-  if (p === SELF) return; /* 扫描器本身要写着特征词清单 */
   const t = fs.readFileSync(p, 'utf8');
+  if (p === SELF || t === SELF_TEXT) return; /* 扫描器本身要写着特征词清单；仓库里那份副本内容相同，同样跳过 */
   traces.forEach((b) => {
     if (t.includes(b)) bad('残留本机痕迹 ' + b + ' → ' + path.relative(ROOT, p));
   });
