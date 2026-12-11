@@ -1,4 +1,4 @@
-﻿// 演示用的假后端：让 demo.html 在没有 uTools、没有真实密码库时也能跑界面
+// 演示用的假后端：让 demo.html 在没有 uTools、没有真实密码库时也能跑界面
 window.utools = {
   copyText: (t) => console.log('[copy]', String(t).replace(/./g, '*')),
   shellOpenExternal: (u) => console.log('[open]', u),

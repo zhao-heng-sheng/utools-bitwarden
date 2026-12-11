@@ -353,3 +353,18 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .topbar { padding: 9px 12px; gap: 10px; }
 .topbar .btn { height: 34px; padding: 0 14px; font-size: 13px; }
 .topbar .btn.icon { width: 34px; padding: 0; font-size: 15px; font-family: "Segoe UI Symbol","Segoe UI",system-ui,sans-serif; }
+
+.cfgstep {
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 6px 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cfgstep-t { font-weight: 600; color: var(--accent); }
+.cfgstep .btn { align-self: flex-start; }
+.cfgstep.done { border-color: var(--line); background: var(--hover); }
+.cfgstep.done .cfgstep-t { color: var(--muted); }

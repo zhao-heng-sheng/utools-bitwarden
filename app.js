@@ -535,6 +535,57 @@ function openSettings(firstRun) {
     return i;
   };
 
+  const needCli = !s.cliExists;
+
+  const runInstall = async (btn, note) => {
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '安装中…';
+    note.textContent = '正在准备…';
+    const timer = setInterval(() => {
+      const st = window.vault.installState && window.vault.installState();
+      if (!st) return;
+      const mb = st.got ? (st.got / 1048576).toFixed(1) + ' MB' : '';
+      note.textContent = (st.msg || st.phase) + (mb ? ' · ' + mb : '');
+    }, 600);
+    const r = await window.vault.installCli({ proxy: '' });
+    clearInterval(timer);
+    btn.disabled = false;
+    btn.textContent = label;
+    if (r && r.ok) {
+      note.textContent = '已安装 bw ' + (r.version || '') + ' · ' + Math.round((r.ms || 0) / 1000) + 's，继续往下填即可';
+      try {
+        cliI.value = r.path;
+        const tip = cliField.querySelector('.cfgtip');
+        if (tip) tip.textContent = '已找到：' + r.path;
+      } catch (_) {}
+    } else {
+      note.textContent = '安装失败：' + ((r && r.message) || '未知错误');
+    }
+    return r;
+  };
+
+  if (needCli) {
+    const card = el('div', 'cfgstep');
+    card.appendChild(el('div', 'cfgstep-t', '第一步：安装 Bitwarden CLI'));
+    card.appendChild(
+      el('div', 'cfgtip', '检测不到 bw.exe。点下面按钮自动下载官方版本（约 21 MB 单文件，不依赖 Node），装好再填服务器信息。')
+    );
+    const stepNote = el('div', 'cfgtip');
+    const stepBtn = el('button', 'btn primary', '自动下载并安装');
+    card.appendChild(stepBtn);
+    card.appendChild(stepNote);
+    dlg.appendChild(card);
+    stepBtn.onclick = async () => {
+      const r = await runInstall(stepBtn, stepNote);
+      if (r && r.ok) {
+        stepBtn.textContent = '已安装';
+        stepBtn.disabled = true;
+        card.classList.add('done');
+      }
+    };
+  }
+
   const urlI = field('服务端地址', inp('https://vault.example.com', s.serverUrl), 'Vaultwarden / Bitwarden 服务器地址，末尾不要带 /');
   const emailI = field('邮箱', inp('you@example.com', s.email), '登录这个密码库用的邮箱');
   const pwdI = field(
@@ -579,28 +630,7 @@ function openSettings(firstRun) {
   envRow.appendChild(envBox);
   dlg.appendChild(envRow);
 
-  dlBtn.onclick = async () => {
-    dlBtn.disabled = true;
-    dlBtn.textContent = '安装中…';
-    envText.textContent = '正在准备…';
-    const timer = setInterval(() => {
-      const st = window.vault.installState && window.vault.installState();
-      if (!st) return;
-      const mb = st.got ? (st.got / 1048576).toFixed(1) + ' MB' : '';
-      envText.textContent = (st.msg || st.phase) + (mb ? ' · ' + mb : '');
-    }, 600);
-    const r = await window.vault.installCli({ proxy: '' });
-    clearInterval(timer);
-    dlBtn.disabled = false;
-    dlBtn.textContent = '重新安装';
-    if (r && r.ok) {
-      cliI.value = r.path;
-      envText.textContent = '已安装 bw ' + (r.version || '') + ' · ' + Math.round((r.ms || 0) / 1000) + 's';
-      cliField.querySelector('.cfgtip').textContent = '已找到：' + r.path;
-    } else {
-      envText.textContent = '安装失败：' + ((r && r.message) || '未知错误');
-    }
-  };
+  dlBtn.onclick = () => runInstall(dlBtn, envText);
 
   probe.onclick = () => {
     const d = window.vault.detectCli();
@@ -718,7 +748,11 @@ async function boot() {
   initSplitters();
   focusSearch();
   const s = window.vault.settings();
-  if (!s.cliExists) status('未找到 Bitwarden CLI，点右上「设置」指定 bw.exe', 'err');
+  if (!s.cliExists) {
+    status('先装 Bitwarden CLI，设置里可以一键下载', 'err');
+    openSettings(true);
+    return;
+  }
   if (!s.configured) {
     status('先完成连接设置', '');
     openSettings(true);
