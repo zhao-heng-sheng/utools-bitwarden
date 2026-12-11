@@ -107,3 +107,29 @@ screenshot/     # 截图
 ## 许可
 
 MIT
+
+## 换一台电脑：环境自动搭
+
+目标机器上什么都没有也能跑起来，三步：
+
+1. **装 Bitwarden CLI**：打开插件 → 右上角 `⚙ 设置` → 「运行环境」点 **自动下载**。
+   插件会查 GitHub 最新 release，下载官方的 `bw-windows-*.zip`（约 21 MB 单文件，不依赖 Node），
+   解压到 `%USERPROFILE%\.utools-vault\bin\bw.exe`，跑一次 `bw --version` 和 `bw serve --help` 校验后才算装好；
+   直连失败会自动换 ghproxy 等镜像重试。
+2. **自建服务用了自签名证书**：在「CA 证书」里选 `.pem`，点 **信任此证书**（只写当前用户的根证书区，不需要管理员）。
+   Node 版 CLI 走 `NODE_EXTRA_CA_CERTS`，Go 版 CLI 走系统证书池，所以这一步对自动下载的新版是必需的。
+3. **填服务器地址、邮箱、主密码**，点「保存并测试」。测试通过后直接进密码库。
+
+配置和缓存都在 `%USERPROFILE%\.utools-vault\`：`settings.json`（可留空主密码）、`cache.json`（首屏秒开用）、`runtime.json`（bw serve 端口）、`bin\bw.exe`。
+
+## 数据流
+
+```
+uTools 插件（渲染层）
+   │  window.vault.*              preload.js（Node 上下文）
+   ▼
+bw serve  127.0.0.1:1808x  ◀──  bw unlock --passwordenv 拿 88 位会话
+   │  HTTP /list /object /sync
+   ▼
+你的 Vaultwarden / Bitwarden 服务端
+```

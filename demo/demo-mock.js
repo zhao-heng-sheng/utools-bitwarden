@@ -9,6 +9,9 @@ window.utools = {
 const demo = { settings: { serverUrl: 'https://vault.example.com', email: 'you@example.com', theme: 'system', rememberPassword: false, cliPath: '', caPath: '' } };
 
 window.vault = {
+  installCli: async () => ({ ok: true, path: 'C:\\Users\\you\\.utools-vault\\bin\\bw.exe', version: '1.22.1', ms: 168000 }),
+  installState: () => ({ phase: 'download', got: 9437184, msg: '通过镜像下载 v1.22.1' }),
+  trustCa: async () => ({ ok: true, message: '已加入当前用户根证书' }),
   settings: () => ({
     serverUrl: demo.settings.serverUrl,
     email: demo.settings.email,

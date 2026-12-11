@@ -569,6 +569,39 @@ function openSettings(firstRun) {
   cliWrap.appendChild(cliI);
   cliWrap.appendChild(probe);
   const cliField = field('bw.exe 路径', cliWrap, s.cliExists ? '已找到：' + s.resolvedCli : '未找到 Bitwarden CLI，请先安装，或在这里填完整路径');
+  const envRow = el('div', 'cfgrow');
+  envRow.appendChild(el('label', null, '运行环境'));
+  const envBox = el('div', 'cfgfle');
+  const envText = el('div', 'cfgtip', s.cliExists ? '已检测到 bw CLI：' + s.resolvedCli : '未检测到 BW CLI，点右侧按钮自动下载安装');
+  const dlBtn = el('button', 'btn', s.cliExists ? '重新安装' : '自动下载');
+  envBox.appendChild(envText);
+  envBox.appendChild(dlBtn);
+  envRow.appendChild(envBox);
+  dlg.appendChild(envRow);
+
+  dlBtn.onclick = async () => {
+    dlBtn.disabled = true;
+    dlBtn.textContent = '安装中…';
+    envText.textContent = '正在准备…';
+    const timer = setInterval(() => {
+      const st = window.vault.installState && window.vault.installState();
+      if (!st) return;
+      const mb = st.got ? (st.got / 1048576).toFixed(1) + ' MB' : '';
+      envText.textContent = (st.msg || st.phase) + (mb ? ' · ' + mb : '');
+    }, 600);
+    const r = await window.vault.installCli({ proxy: '' });
+    clearInterval(timer);
+    dlBtn.disabled = false;
+    dlBtn.textContent = '重新安装';
+    if (r && r.ok) {
+      cliI.value = r.path;
+      envText.textContent = '已安装 bw ' + (r.version || '') + ' · ' + Math.round((r.ms || 0) / 1000) + 's';
+      cliField.querySelector('.cfgtip').textContent = '已找到：' + r.path;
+    } else {
+      envText.textContent = '安装失败：' + ((r && r.message) || '未知错误');
+    }
+  };
+
   probe.onclick = () => {
     const d = window.vault.detectCli();
     if (d.path) cliI.value = d.path;
@@ -576,6 +609,18 @@ function openSettings(firstRun) {
   };
 
   const caI = field('CA 证书（可选）', inp('自建服务 + 自签证书时填写', s.caPath), '填 .pem / .crt 全路径，作为 NODE_EXTRA_CA_CERTS 使用');
+
+  const caBtn = el('button', 'btn', '信任此证书');
+  caI.parentNode.appendChild(caBtn);
+  caBtn.onclick = async () => {
+    caBtn.disabled = true;
+    caBtn.textContent = '导入中…';
+    const r = await window.vault.trustCa();
+    caBtn.disabled = false;
+    caBtn.textContent = '信任此证书';
+    const tip = caI.parentNode.querySelector('.cfgtip');
+    if (tip) tip.textContent = r.ok ? '已导入当前用户根证书，Go 版 bw 可直接连自建服务' : '导入失败：' + r.message;
+  };
 
   const msg = el('div', 'cfgmsg');
   dlg.appendChild(msg);

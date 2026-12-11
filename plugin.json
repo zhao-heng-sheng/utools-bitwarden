@@ -2,7 +2,7 @@
   "pluginName": "bitwarden密码库",
   "description": "针对自建 Bitwarden（Vaultwarden）服务端：查看和编辑密码库全部字段，改完直接同步回服务端",
   "author": "zhao-heng-sheng",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "main": "index.html",
   "logo": "logo.png",
   "preload": "preload.js",

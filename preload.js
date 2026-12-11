@@ -394,6 +394,18 @@ function unwrap(o) {
   return cur;
 }
 
+
+/* ---------------- CLI 自动安装 ---------------- */
+const installer = require('./lib/installer');
+
+function installCli(opts) {
+  const o = opts || {};
+  return installer.installCli(o).then((r) => {
+    if (r && r.ok && !o.dir) saveSettings({ cliPath: r.path });
+    return r;
+  });
+}
+
 /* ---------------- 对外 API ---------------- */
 const apiSurface = {
   settings() {
@@ -425,6 +437,27 @@ const apiSurface = {
   detectCli() {
     const d = detectCli();
     return { path: d.path, candidates: d.candidates };
+  },
+
+  installCli(opts) {
+    return installCli(opts);
+  },
+
+  installState() {
+    return installJob || null;
+  },
+
+  // 把自建服务的 CA 装进「当前用户」的根证书区（不需要管理员），
+  // Go 版 bw 走系统证书池，NODE_EXTRA_CA_CERTS 对它无效。
+  trustCa() {
+    return new Promise((resolve) => {
+      const s = readSettings();
+      if (!s.caPath || !exists(s.caPath)) return resolve({ ok: false, message: '请先选择 CA 证书文件' });
+      execFile('certutil', ['-user', '-addstore', '-f', 'Root', s.caPath], { windowsHide: true }, (err, so, se) => {
+        if (err) return resolve({ ok: false, message: (se || so || err.message || '').trim() });
+        resolve({ ok: true, message: '已加入当前用户根证书' });
+      });
+    });
   },
 
   async test(override) {
