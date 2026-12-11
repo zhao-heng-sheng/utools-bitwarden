@@ -79,7 +79,7 @@ let sizes = (() => {
 })();
 
 function applySizes() {
-  const f = $('#sidepane');
+  const f = $('#filters');
   const l = document.querySelector('.listwrap');
   if (f) { f.style.width = sizes.filters + 'px'; f.style.flexBasis = sizes.filters + 'px'; }
   if (l) { l.style.width = sizes.list + 'px'; l.style.flexBasis = sizes.list + 'px'; }

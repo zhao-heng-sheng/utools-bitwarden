@@ -345,3 +345,11 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .ffoot .ficon:active { transform: scale(.95); }
 .ffoot .ficon { font-size: 15px; font-family: "Segoe UI Symbol", "Segoe UI", system-ui, sans-serif; color: var(--text-2); }
 .ffoot .ficon:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+
+/* ── 2026-12-11 第十三轮：按钮回到顶栏，侧栏恢复单列 ── */
+.filters { display: block; padding: 8px 6px; overflow-y: auto; }
+.filterlist { padding: 0; }
+.ffoot { display: none; }
+.topbar { padding: 9px 12px; gap: 10px; }
+.topbar .btn { height: 34px; padding: 0 14px; font-size: 13px; }
+.topbar .btn.icon { width: 34px; padding: 0; font-size: 15px; font-family: "Segoe UI Symbol","Segoe UI",system-ui,sans-serif; }
