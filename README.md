@@ -26,6 +26,8 @@
 
 在 uTools 插件应用市场搜索「bitwarden密码库」安装（发布后可用）。
 
+也可以直接下载 [Releases](https://github.com/zhao-heng-sheng/utools-bitwarden/releases) 里的 `bitwarden-vault-1.0.1.upxs`，拖进 uTools 窗口即可安装。
+
 ### 方式二：开发模式
 
 1. 打开 uTools → 应用市场 → 安装 **uTools 开发者工具**
