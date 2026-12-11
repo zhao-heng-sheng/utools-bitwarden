@@ -295,6 +295,23 @@ function moveItemBy(id, dir) {
   return true;
 }
 
+async function toggleFavorite(item) {
+  const next = !item.favorite;
+  const t0 = Date.now();
+  try {
+    await window.vault.saveItem(Object.assign({}, item, { favorite: next }));
+    const msg = await autoSync(next ? '已收藏' : '已取消收藏');
+    await reload(true);
+    selectItem(item.id, true);
+    status(
+      `${next ? '已收藏' : '已取消收藏'}「${item.name || '未命名'}」 ${Date.now() - t0} ms · ${msg}`,
+      'ok'
+    );
+  } catch (e) {
+    status('收藏失败：' + (e.message || e), 'err');
+  }
+}
+
 function clearDropHint() {
   Array.prototype.forEach.call(document.querySelectorAll('.row.drop-before,.row.drop-after'), (n) =>
     n.classList.remove('drop-before', 'drop-after')
@@ -969,6 +986,10 @@ function bindListEvents(box) {
         label: '复制密码',
         disabled: !(item.login && item.login.password),
         run: () => copy(item.login.password, '密码'),
+      },
+      {
+        label: item.favorite ? '取消收藏' : '收藏',
+        run: () => toggleFavorite(item),
       },
       {
         label: pinned ? '取消置顶' : '置顶',
