@@ -381,3 +381,42 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .genrow .gent { width: 26px; text-align: right; color: var(--text); }
 .genrow .genprev { font-family: Consolas, Menlo, monospace; font-size: 12px; }
 .genacts { justify-content: flex-end; }
+
+/* ── 2026-12-16 第十四轮：设置项对齐 / 搜索框清除按钮 ── */
+/* 设置弹窗里的下拉框与输入框统一：同高、同边距、同边框、同圆角 */
+.dialog.cfg input.grow,
+.dialog.cfg select.grow {
+  width: 100%; height: 32px; flex: 0 0 auto;
+  border: 1px solid var(--line); border-radius: 8px;
+  background-color: var(--panel); color: var(--text);
+  font-size: 13px; font-family: inherit;
+}
+.dialog.cfg input.grow { padding: 0 10px; }
+.dialog.cfg select.grow {
+  padding: 0 30px 0 10px !important;
+  background-position: right 10px center;
+  background-repeat: no-repeat;
+}
+.dialog.cfg input.grow:hover,
+.dialog.cfg select.grow:hover { border-color: var(--line-strong); background-color: var(--panel); }
+.dialog.cfg input.grow:focus,
+.dialog.cfg select.grow:focus {
+  border-color: var(--accent); background-color: var(--panel);
+  box-shadow: 0 0 0 3px var(--accent-soft); outline: none;
+}
+.dialog.cfg input.grow::placeholder { color: var(--muted-2); }
+
+/* 搜索框：右侧清除按钮（有内容才显示） */
+.searchbox { position: relative; flex: 1 1 auto; min-width: 120px; display: flex; align-items: center; }
+.searchbox .search { flex: 1 1 auto; min-width: 0; width: 100%; padding-right: 38px; }
+.qclear {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .12s ease, color .12s ease;
+}
+.qclear:hover { background: var(--chip); color: var(--text); }
+.qclear:active { background: var(--line); }
+.qclear[hidden] { display: none; }
+.qclear svg { display: block; pointer-events: none; }

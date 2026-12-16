@@ -81,8 +81,7 @@ function openSettings(firstRun) {
     themeSel.appendChild(o);
   });
   themeSel.onchange = () => applyTheme(themeSel.value);
-  const themeField = field('主题', themeSel, '默认跟随系统外观，也可以强制浅色或深色');
-  themeField.style.minWidth = '160px';
+  field('主题', themeSel, '默认跟随系统外观，也可以强制浅色或深色');
 
   const cliWrap = el('div', 'cfgfle');
   const cliI = inp('留空自动探测', s.cliPath);
@@ -140,7 +139,7 @@ function openSettings(firstRun) {
       serverUrl: urlI.value.trim().replace(/\/+$/, ''),
       email: emailI.value.trim(),
       rememberPassword: !!rememberI.checked,
-    theme: themeSel.value || 'system',
+      theme: themeSel.value || 'system',
       cliPath: cliI.value.trim(),
       caPath: caI.value.trim(),
     };
@@ -174,4 +173,3 @@ function openSettings(firstRun) {
   };
   setTimeout(() => urlI.focus(), 0);
 }
-

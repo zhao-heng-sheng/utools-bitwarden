@@ -1068,7 +1068,14 @@ function openGenerator(anchorBtn, apply) {
 
 /* ---------- 事件 ---------- */
 let searchTimer = null;
-$('#q').addEventListener('input', (e) => {
+const qInput = $('#q');
+const qClear = $('#qClear');
+// 搜索框有内容时才显示右侧的清除按钮
+function syncSearchClear() {
+  if (qClear) qClear.hidden = !qInput.value;
+}
+qInput.addEventListener('input', (e) => {
+  syncSearchClear();
   clearTimeout(searchTimer);
   const v = e.target.value.trim();
   searchTimer = setTimeout(() => {
@@ -1076,7 +1083,19 @@ $('#q').addEventListener('input', (e) => {
     renderList();
   }, 120);
 });
-$('#q').addEventListener('keydown', (e) => {
+if (qClear) {
+  // 按下时不让输入框失焦，点完继续打字
+  qClear.addEventListener('mousedown', (e) => e.preventDefault());
+  qClear.onclick = () => {
+    qInput.value = '';
+    syncSearchClear();
+    clearTimeout(searchTimer);
+    state.kw = '';
+    renderList();
+    qInput.focus();
+  };
+}
+qInput.addEventListener('keydown', (e) => {
   const list = currentItems();
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
@@ -1095,6 +1114,7 @@ $('#q').addEventListener('keydown', (e) => {
     }
   } else if (e.key === 'Escape') {
     e.target.value = '';
+    syncSearchClear();
     state.kw = '';
     renderList();
   }
@@ -1174,7 +1194,7 @@ try {
       const p = String(payload || '').trim();
       if (type === 'text' && p && !SELF_WORDS.includes(p.toLowerCase())) {
         const q = $('#q');
-        if (q) { q.value = p; renderList(); }
+        if (q) { q.value = p; syncSearchClear(); renderList(); }
       }
     });
   }
