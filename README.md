@@ -38,7 +38,7 @@
 
 ### 方式二：upxs 离线包
 
-下载 [Releases](https://github.com/zhao-heng-sheng/utools-bitwarden/releases) 里的 `bitwarden-vault-1.0.5.upxs`，拖进 uTools 窗口即可安装。
+下载 [Releases](https://github.com/zhao-heng-sheng/utools-bitwarden/releases) 里最新版的 `bitwarden-vault-*.upxs`，拖进 uTools 窗口即可安装。
 
 ### 方式三：开发模式
 
