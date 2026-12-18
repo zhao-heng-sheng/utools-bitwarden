@@ -644,6 +644,21 @@ const apiSurface = {
     return { items, folders, ms: Date.now() - t0 };
   },
 
+  // 回收站只从服务端实时读取，不能混入或覆盖本地 active 缓存
+  async listTrash() {
+    const t0 = Date.now();
+    const ret = unwrap(await api('GET', '/list/object/items?trash=true'));
+    if (!Array.isArray(ret)) throw new Error('回收站列表格式异常');
+    return { items: ret, ms: Date.now() - t0 };
+  },
+
+  async restoreItem(id) {
+    if (!id) throw new Error('缺少要恢复的条目 ID');
+    // bw serve 的恢复路由是 POST /restore/:object/:id（不是 PUT）；成功时只返回 { success: true }
+    await api('POST', '/restore/item/' + encodeURIComponent(id));
+    return { ok: true };
+  },
+
   cached() {
     return readCache();
   },

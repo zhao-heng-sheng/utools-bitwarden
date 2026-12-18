@@ -28,7 +28,10 @@ function dialogBox(title, opts) {
     ok.onclick = () => close(input ? input.value.trim() : true);
     mask.onclick = (e) => { if (e.target === mask) close(null); };
     mask.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') close(null);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close(null);
+      }
       if (e.key === 'Enter') ok.click();
     });
     setTimeout(() => { if (input) { input.focus(); input.select(); } else ok.focus(); }, 0);
@@ -162,4 +165,3 @@ if (THEME_MEDIA && THEME_MEDIA.addEventListener) {
     if (pref === 'system') applyTheme('system');
   });
 }
-

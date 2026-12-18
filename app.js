@@ -6,6 +6,42 @@ function focusSearch() {
   requestAnimationFrame(() => { try { q.focus(); q.select(); } catch (_) {} });
 }
 
+/* ---------- 操作图标：统一内联 SVG，放大并按按钮中心对齐 ---------- */
+const ICON_BODIES = {
+  refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+  restore: '<path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5"/>',
+  settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  generate: '<g transform="translate(-0.775 0.6)"><path d="M4.2 19.8 13.4 10.6" stroke-width="2.2"/><path d="m17.2 3.4 1.15 2.65 2.65 1.15-2.65 1.15-1.15 2.65-1.15-2.65-2.65-1.15 2.65-1.15Z" fill="currentColor" stroke="none"/><path d="M6.6 3v4.4M4.4 5.2h4.4" stroke-width="1.8"/><circle cx="20.2" cy="15.2" r="1.15" fill="currentColor" stroke="none"/></g>',
+  eye: '<path d="M2.2 12S5.8 5.5 12 5.5 21.8 12 21.8 12 18.2 18.5 12 18.5 2.2 12 2.2 12Z"/><circle cx="12" cy="12" r="3"/>',
+  eyeOff: '<path d="M2.8 12s3.5-6.2 9.2-6.2S21.2 12 21.2 12s-3.5 6.2-9.2 6.2S2.8 12 2.8 12Z"/><circle cx="12" cy="12" r="2.8"/><path d="M4.5 4.5 19.5 19.5"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  close: '<path d="M5.2 5.2 18.8 18.8M18.8 5.2 5.2 18.8"/>',
+  external: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  star: '<g transform="translate(0 0.655)"><path d="m12 3.2 2.65 5.37 5.91.86-4.28 4.17 1.01 5.89L12 16.71l-5.29 2.78 1.01-5.89-4.28-4.17 5.91-.86Z"/></g>',
+  starFilled: '<g transform="translate(0 0.655)"><path d="m12 3.2 2.65 5.37 5.91.86-4.28 4.17 1.01 5.89L12 16.71l-5.29 2.78 1.01-5.89-4.28-4.17 5.91-.86Z" fill="currentColor" stroke="none"/></g>',
+};
+function uiIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.innerHTML = ICON_BODIES[name] || '';
+  return svg;
+}
+function iconButton(name, title) {
+  const b = el('button', 'mini iconbtn');
+  b.type = 'button';
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.appendChild(uiIcon(name));
+  return b;
+}
+
 function agoText(ts) {
   if (!ts) return '未知时间';
   const d = Math.max(0, Date.now() - ts);
@@ -60,20 +96,52 @@ async function reload(initial) {
     invalidateBase();
     state.folders = data.folders || [];
     applyFolderOrder();
-    status(`已载入 ${state.items.length} 条 · ${state.folders.length} 个分组 · ${Date.now() - t0} ms`, 'ok');
-    if (initial) {
+
+    // 回收站单独读取，失败不能伪装成空回收站，也不能影响正常条目的使用
+    let trashProblem = '';
+    try {
+      const tr = await window.vault.listTrash();
+      if (!tr || !Array.isArray(tr.items)) throw new Error('回收站列表格式异常');
+      state.trash = tr.items
+        .filter((i) => i && i.id && i.deletedDate)
+        .sort((a, b) => (Date.parse(b.deletedDate) || 0) - (Date.parse(a.deletedDate) || 0) ||
+          String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
+      state.trashLoaded = true;
+      state.trashError = '';
+    } catch (e) {
+      state.trash = [];
+      state.trashLoaded = false;
+      state.trashError = (e && e.message) || String(e);
+      trashProblem = state.trashError;
+    }
+
+    if (trashProblem) status(`已载入 ${state.items.length} 条；回收站读取失败：${trashProblem}`, 'err');
+    else status(`已载入 ${state.items.length} 条 · 回收站 ${state.trash.length} 条 · ${state.folders.length} 个分组 · ${Date.now() - t0} ms`, 'ok');
+    if (initial && !trashProblem) {
       const st = await window.vault.status();
-      if (st && st.lastSync) status(`已载入 ${state.items.length} 条（上次同步 ${fmtDate(st.lastSync)}）`, 'ok');
+      if (st && st.lastSync) status(`已载入 ${state.items.length} 条 · 回收站 ${state.trash.length} 条（上次同步 ${fmtDate(st.lastSync)}）`, 'ok');
     }
     renderFilters();
     renderList();
-    if (state.selId) {
+    if (state.trashView) {
+      if (state.trashError) {
+        clearDetail();
+        renderTrashUnavailable(state.trashError);
+      } else if (state.selId && state.trash.some((x) => x.id === state.selId)) {
+        selectItem(state.selId, true);
+      } else {
+        clearDetail();
+        if (!state.trashError) showTrashHint();
+      }
+    } else if (state.selId) {
       const still = state.items.find((x) => x.id === state.selId);
       if (still) selectItem(state.selId, true);
       else clearDetail();
     }
+    return { ok: true, trashOk: !trashProblem };
   } catch (e) {
     status('读取失败：' + (e.message || e), 'err');
+    return { ok: false, trashOk: false, error: (e && e.message) || String(e) };
   }
 }
 
@@ -81,26 +149,32 @@ async function reload(initial) {
 function itemsByType(t) {
   return state.items.filter((i) => i.type === t);
 }
+// 侧栏数字按当前搜索命中范围统计；当前点选的类型/分组不再二次缩小计数，方便看清各分组各命中多少
+function countScopeItems() {
+  return state.kw ? state.items.filter((i) => matches(i, state.kw)) : state.items;
+}
 function renderFilters() {
   const box = $('#filters');
   box.innerHTML = '';
+  const counted = countScopeItems();
+  const countOfType = (t) => counted.filter((i) => i.type === t).length;
 
   const all = el('div', 'fitem active');
   all.dataset.kind = 'all';
-  all.innerHTML = `<span>全部条目</span><b>${state.items.length}</b>`;
+  all.innerHTML = `<span>全部条目</span><b>${counted.length}</b>`;
   box.appendChild(all);
 
   const fav = el('div', 'fitem');
   fav.dataset.kind = 'fav';
-  fav.innerHTML = `<span>★ 收藏</span><b>${state.items.filter((i) => i.favorite).length}</b>`;
+  fav.innerHTML = `<span>★ 收藏</span><b>${counted.filter((i) => i.favorite).length}</b>`;
   box.appendChild(fav);
 
-  // 「类型」只在库里存在登录以外的条目时才出现；全库都是登录时它是噪音
+  // 「类型」只在全库存在登录以外的条目时才出现；区块显隐不随关键词变化，搜索时只更新右侧数字
   const typesPresent = [1, 2, 3, 4].filter((t) => itemsByType(t).length);
   if (typesPresent.length > 1) {
     box.appendChild(el('div', 'fgroup', '类型'));
     typesPresent.forEach((t) => {
-      const n = itemsByType(t).length;
+      const n = countOfType(t);
       const d = el('div', 'fitem');
       d.dataset.kind = 'type';
       d.dataset.value = String(t);
@@ -114,7 +188,9 @@ function renderFilters() {
     gh.innerHTML = '分组<small>拖拽 · 右键管理</small>';
     box.appendChild(gh);
     orderedFolders().forEach((f) => {
-      const n = state.items.filter((i) => i.folderId === f.id).length;
+      const n = counted.filter((i) => i.folderId === f.id).length;
+      // 右键菜单顺序看分组真实是否有条目，不能按搜索后的命中数判断
+      const hasItems = state.items.some((i) => i.folderId === f.id);
       const d = el('div', 'fitem');
       d.dataset.kind = 'folder';
       d.dataset.value = f.id;
@@ -134,7 +210,7 @@ function renderFilters() {
         ev.stopPropagation();
         // 有内容的分组：重命名放首位（日常改名字最频繁）；空分组：新建放首位
         const menu =
-          n > 0
+          hasItems
             ? [
                 { label: '重命名分组…', run: () => renameFolder(f.id) },
                 { label: '新建分组…', run: newFolder },
@@ -149,7 +225,7 @@ function renderFilters() {
       });
       box.appendChild(d);
     });
-    const ns = state.items.filter((i) => !i.folderId).length;
+    const ns = counted.filter((i) => !i.folderId).length;
     const d = el('div', 'fitem');
     d.dataset.kind = 'folder';
     d.dataset.value = '';
@@ -163,6 +239,15 @@ function renderFilters() {
     box.appendChild(d);
   }
 
+  // 回收站独立于分组：搜索时按关键词统计，加载中/失败不显示成 0 条
+  box.appendChild(el('div', 'fsep'));
+  const trashHits = state.trashLoaded ? (state.kw ? state.trash.filter((i) => matches(i, state.kw)).length : state.trash.length) : null;
+  const trash = el('div', 'fitem trashf');
+  trash.dataset.kind = 'trash';
+  trash.innerHTML = '<span>回收站</span><b>' + (trashHits === null ? (state.trashError ? '!' : '…') : trashHits) + '</b>';
+  trash.title = state.trashError ? '回收站读取失败：' + state.trashError : '查看已删除的条目并恢复';
+  box.appendChild(trash);
+
   // 分组栏空白处右键 = 新建分组
   if (!box.dataset.ctxBound) {
     box.dataset.ctxBound = '1';
@@ -171,17 +256,33 @@ function renderFilters() {
       ev.preventDefault();
       showCtx(ev.clientX, ev.clientY, [{ label: '新建分组…', run: newFolder }]);
     });
+    /* 拖拽中顺带清掉残留的高亮（容器只绑定一次，搜索时重绘分组不会反复叠加监听） */
+    box.addEventListener('dragend', () => {
+      box.querySelectorAll('.fitem.drop, .fitem.drop-after').forEach((x) => x.classList.remove('drop', 'drop-after'));
+    });
   }
 
   box.querySelectorAll('.fitem').forEach((n) => {
+    const trashEntry = n.dataset.kind === 'trash';
     n.classList.toggle(
       'active',
-      (state.typeFilter === 'all' && state.folderFilter === 'all' && n.dataset.kind === 'all') ||
-        (state.typeFilter === 'fav' && n.dataset.kind === 'fav') ||
-        (state.typeFilter === 'type' && n.dataset.kind === 'type' && n.dataset.value === String(state.typeFilterValue)) ||
-        (state.typeFilter === 'folder' && n.dataset.kind === 'folder' && n.dataset.value === state.folderFilter)
+      state.trashView
+        ? trashEntry
+        : !trashEntry &&
+            ((state.typeFilter === 'all' && state.folderFilter === 'all' && n.dataset.kind === 'all') ||
+              (state.typeFilter === 'fav' && n.dataset.kind === 'fav') ||
+              (state.typeFilter === 'type' && n.dataset.kind === 'type' && n.dataset.value === String(state.typeFilterValue)) ||
+              (state.typeFilter === 'folder' && n.dataset.kind === 'folder' && n.dataset.value === state.folderFilter))
     );
     n.onclick = () => {
+      if (trashEntry) {
+        enterTrash();
+        return;
+      }
+      if (state.trashView) {
+        state.trashView = false;
+        clearDetail();
+      }
       if (n.dataset.kind === 'all') {
         state.typeFilter = 'all';
         state.folderFilter = 'all';
@@ -234,10 +335,6 @@ function renderFilters() {
     });
   });
 
-  /* 拖拽中顺带清掉残留的高亮 */
-  box.addEventListener('dragend', () => {
-    box.querySelectorAll('.fitem.drop, .fitem.drop-after').forEach((x) => x.classList.remove('drop', 'drop-after'));
-  });
 }
 
 /* ---------- 中间列表 ---------- */
@@ -276,6 +373,10 @@ function invalidateBase() {
 }
 
 function currentItems() {
+  if (state.trashView) {
+    // 回收站固定按删除时间从新到旧展示，不受正常条目的本机排序/置顶影响
+    return state.kw ? state.trash.filter((i) => matches(i, state.kw)) : state.trash.slice();
+  }
   let list = baseList().slice();
   if (state.typeFilter === 'fav') list = list.filter((i) => i.favorite);
   else if (state.typeFilter === 'type') list = list.filter((i) => i.type === state.typeFilterValue);
@@ -285,16 +386,31 @@ function currentItems() {
 }
 
 function subtitle(item) {
+  // 回收站列表只用非秘密字段帮助识别条目：安全笔记和仅有备注的登录条目不能把正文摘到行里
+  if (state.trashView && item.deletedDate) {
+    const when = '删除于 ' + fmtDate(item.deletedDate) + ' · ';
+    if (item.type === 2) return when + '安全笔记';
+    if (item.type === 1) {
+      const u = item.login && item.login.username;
+      const first = item.login && item.login.uris && item.login.uris[0] && item.login.uris[0].uri;
+      return when + (u || first || '登录条目');
+    }
+    if (item.type === 3) return when + ((item.card && item.card.brand) || '银行卡');
+    if (item.type === 4) return when + ([getPath(item, 'identity.firstName'), getPath(item, 'identity.email')].filter(Boolean).join(' · ') || '身份信息');
+    // 其他/未来新增类型也不把备注正文带到回收站列表
+    return when + '其他类型';
+  }
   const folder = folderName(item.folderId);
+  let text;
   if (item.type === 1) {
     const u = item.login && item.login.username;
     const first = item.login && item.login.uris && item.login.uris[0] && item.login.uris[0].uri;
     const note = (item.notes || '').split('\n')[0].slice(0, 46);
-    return u || first || note || folder || '登录条目';
-  }
-  if (item.type === 3) return (item.card && item.card.brand) || '银行卡';
-  if (item.type === 4) return [getPath(item, 'identity.firstName'), getPath(item, 'identity.email')].filter(Boolean).join(' · ') || '身份信息';
-  return (item.notes || '').split('\n')[0].slice(0, 46) || '安全笔记';
+    text = u || first || note || folder || '登录条目';
+  } else if (item.type === 3) text = (item.card && item.card.brand) || '银行卡';
+  else if (item.type === 4) text = [getPath(item, 'identity.firstName'), getPath(item, 'identity.email')].filter(Boolean).join(' · ') || '身份信息';
+  else text = (item.notes || '').split('\n')[0].slice(0, 46) || '安全笔记';
+  return state.trashView && item.deletedDate ? '删除于 ' + fmtDate(item.deletedDate) + ' · ' + text : text;
 }
 
 function esc(s) {
@@ -328,6 +444,10 @@ function bindListEvents(box) {
   });
 
   box.addEventListener('dragstart', (ev) => {
+    if (state.trashView) {
+      ev.preventDefault();
+      return;
+    }
     const row = rowOf(ev);
     if (!row) return;
     dragId = row.dataset.id;
@@ -347,6 +467,7 @@ function bindListEvents(box) {
   });
 
   box.addEventListener('dragover', (ev) => {
+    if (state.trashView) return;
     const types = Array.prototype.slice.call((ev.dataTransfer && ev.dataTransfer.types) || []);
     if (types.indexOf('application/x-vault-item') < 0) return;
     const row = rowOf(ev);
@@ -365,6 +486,10 @@ function bindListEvents(box) {
   });
 
   box.addEventListener('drop', (ev) => {
+    if (state.trashView) {
+      ev.preventDefault();
+      return;
+    }
     const row = rowOf(ev);
     if (!row) return;
     let moveId = dragId;
@@ -383,6 +508,18 @@ function bindListEvents(box) {
   box.addEventListener('contextmenu', (ev) => {
     ev.preventDefault();
     const row = rowOf(ev);
+    if (state.trashView) {
+      if (!row) {
+        showCtx(ev.clientX, ev.clientY, [{ label: '刷新回收站', run: () => reload() }]);
+        return;
+      }
+      const trashed = state.trash.find((x) => x.id === row.dataset.id);
+      if (!trashed) return;
+      showCtx(ev.clientX, ev.clientY, [
+        { label: '恢复到密码库', disabled: !!state.restoringId, run: () => restoreTrashItem(trashed.id) },
+      ]);
+      return;
+    }
     if (!row) {
       showCtx(ev.clientX, ev.clientY, [{ label: '新建条目…', run: createNew }]);
       return;
@@ -433,13 +570,14 @@ function measureRowH(box) {
 
 function rowHtml(item) {
   const icon = item.type === 2 ? '▤' : item.type === 3 ? '▥' : item.type === 4 ? '☺' : '●';
-  const cls = 'row' + (item.id === state.selId ? ' active' : '') + (item.favorite ? ' fav' : '');
+  const trashed = state.trashView;
+  const cls = 'row' + (item.id === state.selId ? ' active' : '') + (!trashed && item.favorite ? ' fav' : '') + (trashed ? ' trashed' : '');
   return (
-    '<div class="' + cls + '" draggable="true" data-id="' + esc(item.id) + '">' +
+    '<div class="' + cls + '" draggable="' + (trashed ? 'false' : 'true') + '" data-id="' + esc(item.id) + '">' +
     '<div class="ic">' + icon + '</div>' +
     '<div class="mid"><div class="t">' + esc(item.name || '(未命名)') + '</div><div class="s">' + esc(subtitle(item)) + '</div></div>' +
-    (isPinned(item.id) ? '<div class="pin">📌</div>' : '') +
-    (item.favorite ? '<div class="star">★</div>' : '') +
+    (!trashed && isPinned(item.id) ? '<div class="pin">📌</div>' : '') +
+    (!trashed && item.favorite ? '<div class="star">★</div>' : '') +
     '</div>'
   );
 }
@@ -449,7 +587,10 @@ function renderWindow(force) {
   const box = $('#list');
   const list = currentItems();
   if (!list.length) {
-    box.innerHTML = '<div class="empty">没有匹配的条目</div>';
+    const text = state.trashView
+      ? (state.trashError ? '回收站读取失败：' + state.trashError : !state.trashLoaded ? '正在读取回收站…' : state.kw ? '没有匹配的条目' : '回收站是空的')
+      : '没有匹配的条目';
+    box.innerHTML = '<div class="empty">' + esc(text) + '</div>';
     vRange = { start: -1, end: -1 };
     return;
   }
@@ -497,11 +638,13 @@ function clearDetail() {
   state.selId = null;
   state.work = null;
   state.isNew = false;
+  state.dirty = false;
   $('#detail').innerHTML = '<div class="empty">选择左侧条目查看全部字段</div>';
 }
 
 /* 切换条目前把未保存的修改静默写回并同步，避免“改了没保存就切走” */
 function flushPending() {
+  if (state.trashView) return;
   if (!state.dirty || state.isNew || !state.work || !state.selId) return;
   const prev = deepCopy(state.work);
   state.dirty = false;
@@ -513,15 +656,210 @@ function flushPending() {
 }
 
 function selectItem(id, keepScroll) {
-  const item = state.items.find((x) => x.id === id);
+  const inTrash = state.trashView;
+  const item = (inTrash ? state.trash : state.items).find((x) => x.id === id);
   if (!item) return;
-  if (state.selId && state.selId !== id) flushPending();
+  if (!inTrash && state.selId && state.selId !== id) flushPending();
   state.selId = id;
   state.isNew = false;
   state.work = deepCopy(item);
+  state.dirty = false;
   renderList();
-  renderDetail();
+  // 回收站只读摘要：绝不挂可编辑表单或保存条，避免 Ctrl+S/字段事件把软删条目写回
+  if (inTrash) renderTrashDetail(item);
+  else renderDetail();
   if (!keepScroll) scrollDetailTop();
+}
+
+/* ---------- 回收站：只读摘要与恢复 ---------- */
+function showTrashHint() {
+  const box = $('#detail');
+  if (!box) return;
+  box.innerHTML = '<div class="empty">选择回收站中的条目查看摘要并恢复</div>';
+}
+
+function appendTrashInfo(parent, label, value, cls) {
+  const r = el('div', 'metarow trashinfo' + (cls ? ' ' + cls : ''));
+  r.appendChild(el('span', 'k', label));
+  const text = value == null || value === '' ? '—' : String(value);
+  const v = el('span', 'v', text);
+  v.title = text;
+  r.appendChild(v);
+  parent.appendChild(r);
+}
+
+function renderTrashUnavailable(message) {
+  const box = $('#detail');
+  box.innerHTML = '';
+  const body = el('div', 'dbody');
+  const card = el('div', 'trashloaderr');
+  card.setAttribute('role', 'alert');
+  card.appendChild(el('div', 'trashloadtitle', '回收站读取失败'));
+  card.appendChild(el('div', 'trashloadmsg', message || '未知错误'));
+  const retry = el('button', 'btn with-icon');
+  retry.type = 'button';
+  retry.appendChild(uiIcon('refresh'));
+  retry.appendChild(el('span', null, '重新读取'));
+  retry.onclick = async () => {
+    retry.disabled = true;
+    await reload(true);
+  };
+  card.appendChild(retry);
+  body.appendChild(card);
+  box.appendChild(body);
+  syncDetailScrollbar();
+}
+
+function renderTrashDetail(it) {
+  const box = $('#detail');
+  box.innerHTML = '';
+  const body = el('div', 'dbody');
+  box.appendChild(body);
+
+  const head = el('div', 'dhead');
+  head.appendChild(el('div', 'dtitle', it.name || '(未命名)'));
+  if (it.type && it.type !== 1) head.appendChild(el('span', 'badge', TYPE_NAME[it.type] || '未知'));
+  head.appendChild(el('span', 'badge trashbadge', '回收站'));
+  body.appendChild(head);
+
+  const notice = el('div', 'trashnotice');
+  notice.appendChild(el('strong', null, '此条目在回收站中'));
+  notice.appendChild(el('p', null, '恢复后即可回到密码库继续查看和编辑。当前只展示摘要，密码、验证码、安全码和备注正文不在此处显示。'));
+  body.appendChild(notice);
+
+  // 摘要只列识别条目所需的非秘密信息；完整数据留在回收站条目中，恢复后再按原有详情展示
+  const summary = el('div', 'trashmeta');
+  if (it.type === 1) {
+    const login = it.login || {};
+    appendTrashInfo(summary, '用户名', login.username || '—');
+    const urls = (login.uris || []).map((u) => u && u.uri).filter(Boolean);
+    appendTrashInfo(summary, '网址', urls.length === 1 ? urls[0] : urls.length > 1 ? urls[0] + '（共 ' + urls.length + ' 条）' : '—');
+  } else if (it.type === 3) {
+    const card = it.card || {};
+    appendTrashInfo(summary, '持卡人', card.cardholderName || '—');
+    appendTrashInfo(summary, '品牌', card.brand || '—');
+    const digits = String(card.number || '').replace(/\s+/g, '');
+    appendTrashInfo(summary, '卡号', digits ? '•••• ' + digits.slice(-4) : '—');
+    appendTrashInfo(summary, '有效期', [card.expMonth, card.expYear].filter(Boolean).join(' / ') || '—');
+  } else if (it.type === 4) {
+    const idn = it.identity || {};
+    appendTrashInfo(summary, '姓名', [idn.firstName, idn.lastName].filter(Boolean).join(' ') || '—');
+    appendTrashInfo(summary, '电子邮箱', idn.email || '—');
+    appendTrashInfo(summary, '公司', idn.company || '—');
+  } else {
+    appendTrashInfo(summary, '备注长度', String((it.notes || '').length) + ' 个字符');
+  }
+  if (it.type !== 2) appendTrashInfo(summary, '备注', (it.notes || '').length ? String(it.notes.length) + ' 个字符（恢复后可查看）' : '无');
+  appendTrashInfo(summary, '自定义字段', (it.fields || []).length ? String(it.fields.length) + ' 个（内容已隐藏）' : '无');
+  const s1 = section('条目摘要');
+  s1.appendChild(summary);
+  body.appendChild(s1);
+
+  const s2 = section('元信息（只读）');
+  const meta = el('div', 'trashmeta');
+  const fn = folderName(it.folderId);
+  appendTrashInfo(meta, '条目 ID', it.id);
+  appendTrashInfo(meta, '类型', TYPE_NAME[it.type] || String(it.type));
+  appendTrashInfo(meta, '删除时间', fmtDate(it.deletedDate), 'trashdate');
+  appendTrashInfo(meta, '创建时间', fmtDate(it.creationDate));
+  appendTrashInfo(meta, '修改时间', fmtDate(it.revisionDate));
+  appendTrashInfo(meta, '所属分组', it.folderId ? (fn || '（原分组已不可用）') : '（未分组）');
+  appendTrashInfo(meta, '收藏', it.favorite ? '是' : '否');
+  s2.appendChild(meta);
+  body.appendChild(s2);
+
+  const bar = el('div', 'savebar trashbar');
+  bar.id = 'trashBar';
+  const left = el('div', 'left');
+  left.appendChild(el('span', 'trashbar-hint', '回收站内只读'));
+  bar.appendChild(left);
+  const right = el('div', 'right');
+  const btn = el('button', 'btn primary with-icon');
+  btn.id = 'trashRestore';
+  btn.type = 'button';
+  btn.disabled = !!state.restoringId;
+  btn.appendChild(uiIcon('restore'));
+  btn.appendChild(el('span', null, state.restoringId ? '正在恢复…' : '恢复到密码库'));
+  btn.onclick = () => restoreTrashItem(it.id);
+  right.appendChild(btn);
+  bar.appendChild(right);
+  box.appendChild(bar);
+  syncDetailScrollbar();
+}
+
+let trashSwitchPending = false;
+async function enterTrash() {
+  if (state.trashView || trashSwitchPending) return;
+  if (state.isNew) {
+    trashSwitchPending = true;
+    let ok = false;
+    try {
+      ok = await dialogBox('放弃正在新建的条目？', {
+        tip: '这条尚未创建的内容不会保存。',
+        okLabel: '放弃并进入回收站',
+        danger: true,
+      });
+    } finally {
+      trashSwitchPending = false;
+    }
+    if (!ok) return;
+  }
+  flushPending();
+  state.trashView = true;
+  clearDetail();
+  renderFilters();
+  renderList();
+  if (state.trashError) {
+    renderTrashUnavailable(state.trashError);
+    status('回收站读取失败：' + state.trashError, 'err');
+  } else if (!state.trashLoaded) {
+    showTrashHint();
+    status('正在读取回收站…');
+  } else {
+    showTrashHint();
+    status('回收站共 ' + state.trash.length + ' 条 · 选中后可恢复到密码库');
+  }
+}
+
+async function restoreTrashItem(id) {
+  if (state.restoringId) return;
+  if (!state.trashView) return;
+  const item = state.trash.find((x) => x.id === id);
+  if (!item || !item.deletedDate) return;
+  state.restoringId = id;
+  status('正在恢复…');
+  if (state.work) renderTrashDetail(state.work);
+  try {
+    const t0 = Date.now();
+    await window.vault.restoreItem(id);
+    const msg = await autoSync('已恢复 ' + (Date.now() - t0) + ' ms');
+    // 服务端已恢复：退出回收站回到正常列表，并让恢复的条目一定能被看见
+    const keepKeyword = state.kw && matches(item, state.kw);
+    state.trashView = false;
+    state.typeFilter = 'all';
+    state.folderFilter = 'all';
+    clearDetail();
+    if (state.kw && !keepKeyword) clearSearch(false);
+    const result = await reload();
+    if (state.items.some((x) => x.id === id)) {
+      putItemOnTop(id);
+      selectItem(id, true);
+      let text = '已恢复「' + (item.name || '未命名') + '」到密码库 · ' + msg;
+      let kind = /同步失败/.test(msg) ? 'err' : 'ok';
+      if (result && result.trashOk === false) {
+        text += '；回收站列表刷新失败：' + state.trashError;
+        kind = 'err';
+      }
+      status(text, kind);
+    } else {
+      status(result && result.ok ? '恢复请求已完成，但刷新后未找到该条目，请重新同步确认' : '恢复请求已提交，但刷新列表失败，请点同步重试', 'err');
+    }
+  } catch (e) {
+    status('恢复失败：' + (e.message || e), 'err');
+  } finally {
+    state.restoringId = null;
+    if (state.trashView && state.work) renderTrashDetail(state.work);
+  }
 }
 
 function field(label, path, opts) {
@@ -560,31 +898,41 @@ function field(label, path, opts) {
       setPath(state.work, path, input.value);
       markDirty();
     };
+    if (o.copy) {
+      const c = iconButton('copy', '复制');
+      c.onclick = () => copy(input.value, label);
+      holder.appendChild(c);
+    }
     if (o.password) {
-      const gen = el('button', 'mini', '⚙');
-      gen.title = '生成随机密码';
+      const eye = iconButton('eye', '显示/隐藏');
+      eye.onclick = () => {
+        input.type = input.type === 'password' ? 'text' : 'password';
+        eye.replaceChildren(uiIcon(input.type === 'password' ? 'eye' : 'eyeOff'));
+      };
+      holder.appendChild(eye);
+    }
+    if (o.password) {
+      // 放在密码行最后一位；只有当前已有内容时才二次确认，取消不会改动原值
+      const gen = iconButton('generate', '生成随机密码');
       gen.onclick = () => {
-        openGenerator(gen, (pw) => {
+        openGenerator(gen, async (pw) => {
+          if (input.value.length > 0) {
+            const ok = await dialogBox('确认替换原密码？', {
+              tip: '新生成的密码会替换当前已有的密码；确认后仍需点「保存」才会写入密码库。',
+              okLabel: '确认替换',
+              danger: true,
+            });
+            if (!ok) return false;
+          }
           input.value = pw;
           input.type = 'text';
           setPath(state.work, path, pw);
           markDirty();
           status('已生成 ' + pw.length + ' 位密码，保存后生效', 'ok');
+          return true;
         });
       };
       holder.appendChild(gen);
-      const eye = el('button', 'mini', '👁');
-      eye.title = '显示/隐藏';
-      eye.onclick = () => {
-        input.type = input.type === 'password' ? 'text' : 'password';
-      };
-      holder.appendChild(eye);
-    }
-    if (o.copy) {
-      const c = el('button', 'mini', '⧉');
-      c.title = '复制';
-      c.onclick = () => copy(input.value, label);
-      holder.appendChild(c);
     }
   }
   holder.insertBefore(input, holder.firstChild);
@@ -638,6 +986,14 @@ const IDENTITY_FIELDS = [
 function scrollDetailTop() {
   const b = document.querySelector('#detail .dbody');
   if (b) b.scrollTop = 0;
+}
+// 滚动区为经典滚动条预留宽度时，底栏右边也预留同宽，保证和卡片外沿逐像素对齐
+function syncDetailScrollbar() {
+  const box = $('#detail');
+  const body = box && box.querySelector('.dbody');
+  if (!body) return;
+  const gutter = Math.max(0, body.offsetWidth - body.clientWidth);
+  box.style.setProperty('--detail-scrollbar', gutter + 'px');
 }
 
 function renderDetail() {
@@ -701,16 +1057,35 @@ function renderDetail() {
         it.login.uris[i].uri = inp.value;
         markDirty();
       };
-      const del = el('button', 'mini', '✕');
-      del.onclick = () => {
-        it.login.uris.splice(i, 1);
+      const del = iconButton('close', '删除网址');
+      let confirmingDelete = false;
+      del.onclick = async () => {
+        if (confirmingDelete) return;
+        confirmingDelete = true;
+        const uris = it.login.uris;
+        const target = uris[i];
+        const ok = await dialogBox('确认删除网址？', {
+          tip: '确认后将从当前条目中移除这条网址；仍需点「保存」才会写入密码库。',
+          okLabel: '确认删除',
+          danger: true,
+        });
+        confirmingDelete = false;
+        if (!ok) {
+          if (del.isConnected) del.focus();
+          return;
+        }
+        // 确认框是异步的：只有原条目仍是当前草稿、原网址仍在时才删除
+        if (state.work !== it) return;
+        const at = uris.indexOf(target);
+        if (at < 0) return;
+        uris.splice(at, 1);
         markDirty();
+        status('网址已删除，保存后生效');
         renderDetail();
       };
-      const go = el('button', 'mini', '↗');
-      go.title = '在浏览器打开';
+      const go = iconButton('external', '在浏览器打开');
       go.onclick = () => window.utools.shellOpenExternal(inp.value);
-      const cp = el('button', 'mini', '⧉');
+      const cp = iconButton('copy', '复制网址');
       cp.onclick = () => copy(inp.value, '网址');
       row.appendChild(inp);
       row.appendChild(cp);
@@ -775,8 +1150,7 @@ function renderDetail() {
       markDirty();
       renderDetail();
     };
-    const del = el('button', 'mini', '✕');
-    del.title = '删除该字段';
+    const del = iconButton('close', '删除该字段');
     del.onclick = () => {
       it.fields.splice(i, 1);
       markDirty();
@@ -807,8 +1181,7 @@ function renderDetail() {
         it.fields[i].value = valInp.value;
         markDirty();
       };
-      const cp = el('button', 'mini', '⧉');
-      cp.title = '复制';
+      const cp = iconButton('copy', '复制');
       cp.onclick = () => copy(valInp.value, f.name || '字段值');
       l2.appendChild(valInp);
       l2.appendChild(cp);
@@ -853,7 +1226,9 @@ function renderDetail() {
     const val = el('span', 'v', v || '—');
     val.title = v || '';
     r.appendChild(val);
-    r.appendChild(el('button', 'mini', '⧉')).onclick = () => copy(v, k);
+    const cp = iconButton('copy', '复制' + k);
+    cp.onclick = () => copy(v, k);
+    r.appendChild(cp);
     meta.appendChild(r);
   });
   s5.appendChild(meta);
@@ -863,7 +1238,10 @@ function renderDetail() {
   const bar = el('div', 'savebar');
   bar.id = 'saveBar';
   const left = el('div', 'left');
-  const favBtn = el('button', 'btn', it.favorite ? '★ 取消收藏' : '☆ 收藏');
+  const favBtn = el('button', 'btn with-icon');
+  favBtn.type = 'button';
+  favBtn.appendChild(uiIcon(it.favorite ? 'starFilled' : 'star'));
+  favBtn.appendChild(el('span', null, it.favorite ? '取消收藏' : '收藏'));
   favBtn.onclick = () => {
     it.favorite = !it.favorite;
     markDirty();
@@ -891,10 +1269,15 @@ function renderDetail() {
   bar.appendChild(right);
   box.appendChild(bar);
   updateSaveBar();
+  syncDetailScrollbar();
 }
 
 /* ---------- 保存 ---------- */
 async function save() {
+  if (state.trashView) {
+    status('回收站中的条目为只读，请先恢复到密码库', 'err');
+    return;
+  }
   if (!state.work) return;
   const it = state.work;
   if (state.isNew) return createSave(it);
@@ -932,6 +1315,12 @@ function blankItem(type) {
 
 /* Electron 不支持 window.prompt，改为在右栏直接编辑一条草稿再创建 */
 function createNew() {
+  // 新建属于正常密码库，若正在看回收站则先退出只读视图
+  if (state.trashView) {
+    state.trashView = false;
+    clearDetail();
+    renderFilters();
+  }
   flushPending();
   const it = blankItem(1);
   it.name = '';
@@ -1025,7 +1414,7 @@ function openGenerator(anchorBtn, apply) {
   const prev = el('input', 'grow genprev');
   prev.readOnly = true;
   r3.appendChild(prev);
-  const refresh = el('button', 'mini', '↻');
+  const refresh = iconButton('refresh', '重新生成密码');
   r3.appendChild(refresh);
   const r4 = el('div', 'genrow genacts');
   const cancel = el('button', 'btn', '取消');
@@ -1045,24 +1434,50 @@ function openGenerator(anchorBtn, apply) {
   refresh.onclick = gen;
   gen();
 
-  cancel.onclick = () => pop.remove();
-  use.onclick = () => {
-    apply(prev.value);
-    pop.remove();
+  const closeOnOut = (ev) => {
+    // 替换确认框也挂载在 body 上，它打开时不能把生成器当成「点到外面」关掉
+    if (document.querySelector('.mask')) return;
+    if (!pop.contains(ev.target)) closePop();
   };
+  function closePop() {
+    pop.remove();
+    document.removeEventListener('mousedown', closeOnOut, true);
+  }
+  cancel.onclick = () => closePop();
+  let applying = false;
+  use.onclick = async () => {
+    if (applying) return;
+    applying = true;
+    use.disabled = true;
+    try {
+      const applied = await apply(prev.value);
+      if (applied === false) {
+        prev.focus();
+        prev.select();
+      } else closePop();
+    } finally {
+      applying = false;
+      use.disabled = false;
+    }
+  };
+  pop.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePop();
+      anchorBtn.focus();
+    }
+  });
   document.body.appendChild(pop);
 
   const r = anchorBtn.getBoundingClientRect();
-  pop.style.left = Math.max(12, Math.min(window.innerWidth - 320, r.left - 210)) + 'px';
-  pop.style.top = Math.min(window.innerHeight - 190, r.bottom + 6) + 'px';
+  const box = pop.getBoundingClientRect();
+  const above = r.top - box.height - 6;
+  const below = r.bottom + 6;
+  pop.style.left = Math.max(12, Math.min(window.innerWidth - box.width - 12, r.right - box.width)) + 'px';
+  pop.style.top = Math.max(8, below + box.height <= window.innerHeight - 8 ? below : above) + 'px';
   prev.focus();
   prev.select();
-  const closeOnOut = (ev) => {
-    if (!pop.contains(ev.target)) {
-      pop.remove();
-      document.removeEventListener('mousedown', closeOnOut, true);
-    }
-  };
   setTimeout(() => document.addEventListener('mousedown', closeOnOut, true), 0);
 }
 
@@ -1074,26 +1489,30 @@ const qClear = $('#qClear');
 function syncSearchClear() {
   if (qClear) qClear.hidden = !qInput.value;
 }
+// 关键词变化的统一入口：中间列表与左侧各分组计数一起刷新
+function applySearch(kw) {
+  clearTimeout(searchTimer);
+  state.kw = kw;
+  renderFilters();
+  renderList();
+}
+// 清除按钮与 Esc 共用：同时清掉输入值和待执行的防抖搜索，并回到搜索框
+function clearSearch(refocus) {
+  qInput.value = '';
+  syncSearchClear();
+  applySearch('');
+  if (refocus) qInput.focus();
+}
 qInput.addEventListener('input', (e) => {
   syncSearchClear();
   clearTimeout(searchTimer);
   const v = e.target.value.trim();
-  searchTimer = setTimeout(() => {
-    state.kw = v;
-    renderList();
-  }, 120);
+  searchTimer = setTimeout(() => applySearch(v), 120);
 });
 if (qClear) {
   // 按下时不让输入框失焦，点完继续打字
   qClear.addEventListener('mousedown', (e) => e.preventDefault());
-  qClear.onclick = () => {
-    qInput.value = '';
-    syncSearchClear();
-    clearTimeout(searchTimer);
-    state.kw = '';
-    renderList();
-    qInput.focus();
-  };
+  qClear.onclick = () => clearSearch(true);
 }
 qInput.addEventListener('keydown', (e) => {
   const list = currentItems();
@@ -1112,28 +1531,49 @@ qInput.addEventListener('keydown', (e) => {
       const target = state.selId ? list.find((x) => x.id === state.selId) : list[0];
       if (target) selectItem(target.id);
     }
-  } else if (e.key === 'Escape') {
-    e.target.value = '';
-    syncSearchClear();
-    state.kw = '';
-    renderList();
+  } else if (e.key === 'Escape' && !e.isComposing) {
+    e.preventDefault();
+    e.stopPropagation();
+    clearSearch(true);
   }
 });
-$('#btnSync').onclick = async () => {
+const btnSync = $('#btnSync');
+btnSync.insertBefore(uiIcon('refresh'), btnSync.firstChild);
+btnSync.setAttribute('aria-label', '从服务端同步');
+btnSync.onclick = async () => {
   status('正在同步…');
   const t0 = Date.now();
   try {
     await window.vault.sync();
-    await reload();
-    status(`同步完成 ${Date.now() - t0} ms`, 'ok');
+    const result = await reload();
+    const cost = Date.now() - t0;
+    if (!result || !result.ok) {
+      status(`同步完成 ${cost} ms，但刷新列表失败：${(result && result.error) || '未知错误'}`, 'err');
+    } else if (result.trashOk === false) {
+      status(`同步完成 ${cost} ms，但回收站读取失败：${state.trashError}`, 'err');
+    } else {
+      status(`同步完成 ${cost} ms`, 'ok');
+    }
   } catch (e) {
     status('同步失败：' + (e.message || e), 'err');
   }
 };
 $('#btnNew').onclick = createNew;
 const btnCfg = $('#btnCfg');
-if (btnCfg) btnCfg.onclick = () => openSettings(false);
+if (btnCfg) {
+  btnCfg.insertBefore(uiIcon('settings'), btnCfg.firstChild);
+  btnCfg.setAttribute('aria-label', '设置');
+  btnCfg.onclick = () => openSettings(false);
+}
 document.addEventListener('keydown', (e) => {
+  // 焦点在详情、列表或按钮上时也能用 Esc 清空搜索并回到输入框；设置/确认弹窗自己处理 Esc
+  if ((e.key === 'Escape' || e.key === 'Esc') && !e.isComposing) {
+    if (document.querySelector('.mask')) return;
+    if (!qInput.value && !state.kw) return;
+    e.preventDefault();
+    clearSearch(true);
+    return;
+  }
   const mod = e.ctrlKey || e.metaKey;
   const k = (e.key || '').toLowerCase();
   if (mod && k === 's') {
@@ -1166,6 +1606,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 window.__vaultUI = { openSettings, reload };
+window.addEventListener('resize', syncDetailScrollbar);
 
 // 每次进入插件都把焦点放回搜索框；带文本进入时直接当关键词搜
 try {
@@ -1194,7 +1635,7 @@ try {
       const p = String(payload || '').trim();
       if (type === 'text' && p && !SELF_WORDS.includes(p.toLowerCase())) {
         const q = $('#q');
-        if (q) { q.value = p; syncSearchClear(); renderList(); }
+        if (q) { q.value = p; syncSearchClear(); applySearch(p); }
       }
     });
   }

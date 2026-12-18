@@ -132,7 +132,11 @@ function openSettings(firstRun) {
   const close = () => mask.remove();
   cancel.onclick = close;
   mask.onclick = (e) => { if (e.target === mask && !firstRun) close(); };
-  mask.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !firstRun) close(); });
+  mask.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    if (!firstRun) close();
+  });
 
   ok.onclick = async () => {
     const patch = {

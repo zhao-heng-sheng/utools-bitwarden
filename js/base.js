@@ -16,6 +16,11 @@ const SHOW_TOTP = false;
 
 const state = {
   items: [],
+  trash: [],
+  trashView: false,
+  trashLoaded: false,
+  trashError: '',
+  restoringId: null,
   folders: [],
   typeFilter: 'all',
   folderFilter: 'all',

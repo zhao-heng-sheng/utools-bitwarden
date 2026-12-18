@@ -159,8 +159,9 @@ body.col-resizing * { user-select: none !important; }
 .detail {
   flex: 1 1 auto; min-width: 280px; display: flex; flex-direction: column;
   overflow: hidden; padding: 0; position: relative;
+  --detail-pad-x: 18px;
 }
-.dbody { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 18px 8px; }
+.dbody { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 14px var(--detail-pad-x) 8px; }
 .detail > .empty { margin: auto; }
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 .dhead { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -216,7 +217,7 @@ label.inline { font-size: 11px; color: var(--muted); }
 
 /* 保存条：常驻详情区底部 */
 .savebar {
-  flex: 0 0 auto; margin: 0 12px 10px;
+  flex: 0 0 auto; margin: 0 calc(var(--detail-pad-x) + var(--detail-scrollbar, 0px)) 10px var(--detail-pad-x);
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
   background: var(--panel);
   border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px;
@@ -232,7 +233,7 @@ label.inline { font-size: 11px; color: var(--muted); }
 @media (max-width: 680px) {
   .brand { display: none; }
   .topbar { gap: 6px; padding: 8px 10px; }
-  .detail { padding: 12px 12px; }
+  .detail { --detail-pad-x: 12px; padding: 0; }
   .sec { padding: 10px 11px; }
 }
 
@@ -420,3 +421,51 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .qclear:active { background: var(--line); }
 .qclear[hidden] { display: none; }
 .qclear svg { display: block; pointer-events: none; }
+
+/* ── 2026-12-18 第十六轮：操作图标放大居中 / 详情底栏与卡片等宽 ── */
+/* 所有图标由同一份 24 栅格 SVG 绘制；按钮自身 flex 居中，图案不再随字体基线偏移 */
+.mini.iconbtn {
+  width: 32px; height: 32px; min-width: 32px; padding: 0; flex: 0 0 32px;
+  display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+  border-radius: 8px; color: var(--text-3);
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.mini.iconbtn:hover { background: var(--hover); border-color: var(--line-strong); color: var(--accent); }
+.mini.iconbtn:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.mini.iconbtn svg { width: 22px; height: 22px; display: block; flex: none; pointer-events: none; }
+
+.btn.icon { display: inline-flex; align-items: center; justify-content: center; line-height: 1; padding: 0; }
+.btn.icon svg { width: 22px; height: 22px; display: block; flex: none; pointer-events: none; }
+.topbar .btn.icon { width: 36px; padding: 0; font-size: inherit; }
+.topbar .btn.icon svg { width: 23px; height: 23px; }
+
+.btn.with-icon { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn.with-icon svg { width: 18px; height: 18px; display: block; flex: none; pointer-events: none; }
+
+/* 清除按钮：叉号略放大；圆形热区仍与搜索框垂直居中 */
+.qclear svg { width: 16px; height: 16px; }
+
+/* ── 2026-12-18 第十八轮：回收站与恢复 ── */
+.fsep { height: 1px; background: var(--line-soft); margin: 8px 10px; }
+.row.trashed .ic { background: var(--danger-soft); color: var(--danger); }
+.row.trashed .s { color: var(--muted); }
+.badge.trashbadge { background: var(--danger-soft); color: var(--danger); border: 1px solid var(--danger-line); font-weight: 600; }
+.trashnotice {
+  background: var(--danger-soft); border: 1px solid var(--danger-line); color: var(--text);
+  border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+}
+.trashnotice strong { display: block; font-size: 13px; margin-bottom: 3px; }
+.trashnotice p { margin: 0; font-size: 12px; line-height: 1.65; color: var(--text-3); }
+.trashmeta .metarow.trashinfo { grid-template-columns: 84px minmax(0, 1fr); gap: 10px; }
+.trashmeta .metarow.trashinfo .v { font-family: inherit; font-size: 12.5px; min-width: 0; }
+.trashmeta .metarow.trashinfo.trashdate .v { color: var(--danger); font-weight: 600; }
+.trashbar .left { align-items: center; min-width: 0; }
+.trashbar-hint { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.trashloaderr {
+  background: var(--danger-soft); border: 1px solid var(--danger-line); border-radius: 10px;
+  padding: 14px; margin-top: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+}
+.trashloadtitle { font-weight: 600; color: var(--danger); }
+.trashloadmsg { color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; }
+.btn:disabled, .btn:disabled:hover { opacity: .55; cursor: not-allowed; }
+.btn.primary:disabled:hover { background: var(--accent); border-color: var(--accent); }

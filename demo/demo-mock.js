@@ -6,6 +6,8 @@ window.utools = {
   dbCryptoStorage: { getItem: () => null, setItem: () => {} },
 };
 
+// 演示回收站：软删后条目离开正常列表，恢复后回到原分组，字段保持不变
+window.__DEMO__.trash = window.__DEMO__.trash || [];
 const demo = { settings: { serverUrl: 'https://vault.example.com', email: 'you@example.com', theme: 'system', rememberPassword: false, cliPath: '', caPath: '' } };
 
 window.vault = {
@@ -20,6 +22,7 @@ window.vault = {
     rememberPassword: true,
     theme: demo.settings.theme || 'system',
     hasPassword: true,
+    secretsEncrypted: true,
     secretMode: 'safe-storage',
     hasApiKey: false,
     cliPath: '',
@@ -35,10 +38,26 @@ window.vault = {
   test: async () => ({ ok: true, ms: 120, status: { userEmail: demo.settings.email, status: 'unlocked' } }),
   status: async () => ({ lastSync: new Date().toISOString(), status: 'unlocked' }),
   listAll: async () => ({ items: window.__DEMO__.items, folders: window.__DEMO__.folders, ms: 3 }),
+  listTrash: async () => ({ items: window.__DEMO__.trash.slice(), ms: 2 }),
   getItem: async (id) => window.__DEMO__.items.find((i) => i.id === id),
   saveItem: async () => ({ ok: true }),
   createItem: async () => ({ ok: true, id: 'demo' }),
-  removeItem: async () => ({ ok: true }),
+  removeItem: async (id) => {
+    const at = window.__DEMO__.items.findIndex((x) => x.id === id);
+    if (at < 0) throw new Error('条目不存在');
+    const item = window.__DEMO__.items.splice(at, 1)[0];
+    item.deletedDate = new Date().toISOString();
+    window.__DEMO__.trash.push(item);
+    return { ok: true };
+  },
+  restoreItem: async (id) => {
+    const at = window.__DEMO__.trash.findIndex((x) => x.id === id);
+    if (at < 0) throw new Error('条目不在回收站');
+    const item = window.__DEMO__.trash.splice(at, 1)[0];
+    delete item.deletedDate;
+    window.__DEMO__.items.push(item);
+    return { ok: true, item };
+  },
   createFolder: async (name) => {
     const f = { id: 'demo-' + Date.now(), name: String(name) };
     window.__DEMO__.folders.push(f);
