@@ -5,6 +5,8 @@
   --input-bg: #fbfcfe;
   --hover: #f3f5f9;
   --chip: #eef1f6;
+  --key-icon-bg: #edf1f7;
+  --key-icon-fg: #2f6fed;
   --line: #e5e7eb;
   --line-soft: #f0f2f6;
   --line-strong: #cfd6e0;
@@ -35,6 +37,8 @@
   --input-bg: #22262e;
   --hover: #262b34;
   --chip: #2a2f39;
+  --key-icon-bg: #252e3d;
+  --key-icon-fg: #8db5ff;
   --line: #2e333d;
   --line-soft: #262b34;
   --line-strong: #3b4351;
@@ -147,8 +151,20 @@ body.col-resizing * { user-select: none !important; }
 .row .ic {
   width: 24px; height: 24px; border-radius: 7px; background: var(--chip); color: var(--muted);
   display: flex; align-items: center; justify-content: center; font-size: 12px; flex: 0 0 24px;
+  position: relative; overflow: hidden;
 }
+/* 登录条目的默认图标：未取到网站图标时显示钥匙；收藏/回收站沿用各自的配色。 */
+.row .ic.is-key { background: var(--key-icon-bg); color: var(--key-icon-fg); }
+.row .ic svg.ic-key { width: 19px; height: 19px; display: block; }
 .row.fav .ic { background: var(--gold-soft); color: var(--gold); }
+/* 网站 favicon：盖在默认图标/类型字符上；取不到或解码失败时撤下，原默认显示照常露出 */
+.row .ic.has-fav { font-size: 0; }
+.row .ic.has-fav > svg.ic-key { display: none; }
+.row .ic img.fav {
+  position: absolute; left: 2px; top: 2px; width: 20px; height: 20px;
+  border-radius: 4px; background: #fff; object-fit: contain; display: block;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .08);
+}
 .row .mid { min-width: 0; flex: 1 1 auto; }
 .row .t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .s { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -11,6 +11,9 @@
 //   * bw serve 空闲 5 分钟后自动 lock 并回收进程。
 const { execFile, execFileSync, spawn } = require('node:child_process');
 const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
+const crypto = require('node:crypto');
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -216,6 +219,249 @@ function saveSettings(patch) {
   if (typeof p.masterPassword === 'string' && p.masterPassword !== '') runtimePwd = p.masterPassword;
   stopServe();
   return next;
+}
+
+/* ---------------- 网站 favicon（服务端 /icons 接口 + 本地缓存） ----------------
+ * 取自密码库条目的网站域名，向用户自己的 Bitwarden / Vaultwarden 服务端请求图标：
+ *   GET {serverUrl}/icons/{hostname}/icon.png
+ * 不跟随条目里的任意 URL 直连目标站点，也不携带任何登录凭据。
+ * 取不到（离线、内网地址超时、无此图标、服务端返回占位图）时不写成功缓存，
+ * 界面保留登录条目的默认钥匙图标（其他类型保留类型字符），不留空白。
+ */
+const ICON_DIR = path.join(DATA_DIR, 'icons');
+const ICON_TIMEOUT_MS = 3500;
+const ICON_TTL_MS = 30 * 24 * 3600 * 1000;
+const ICON_FAIL_TTL_MS = 5000;
+const ICON_MAX_BYTES = 512 * 1024;
+const ICON_MAX_PARALLEL = 3;
+const ICON_MAX_REDIRECTS = 3;
+
+const iconMem = new Map(); // host -> { at, type, dataUrl }
+const iconFail = new Map(); // host -> { at, retry }
+const iconInflight = new Map(); // host -> Promise
+const iconQueue = [];
+let iconActive = 0;
+
+// 只接受 http/https 网址里的主机名；裸域名（example.com/path）按 https 处理
+function iconHostOf(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+    // 已是带协议头的 URL
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    // host:port（域名含点或 localhost）不是协议头，补上 https:// 再解析；
+    // mailto: / androidapp: / ssh: 等非网页协议仍然跳过
+    const hp = /^([a-z][a-z0-9+.-]*):(\d+)(?:[\/?#]|$)/i.exec(s);
+    if (hp && (hp[1].includes('.') || hp[1].toLowerCase() === 'localhost')) s = 'https://' + s;
+    else return '';
+  } else {
+    s = 'https://' + s;
+  }
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    let h = u.hostname.toLowerCase();
+    if (h.endsWith('.')) h = h.slice(0, -1);
+    if (!h || h.length > 253) return '';
+    return h;
+  } catch (_) {
+    return '';
+  }
+}
+
+function iconFile(host) {
+  return path.join(ICON_DIR, crypto.createHash('sha256').update(host).digest('hex') + '.json');
+}
+
+function readIconDisk(host) {
+  try {
+    const o = JSON.parse(fs.readFileSync(iconFile(host), 'utf8'));
+    if (!o || o.host !== host) return null;
+    if (typeof o.dataUrl !== 'string' || !/^data:image\//i.test(o.dataUrl)) return null;
+    if (!o.at || !o.type) return null;
+    return { at: o.at, type: o.type, dataUrl: o.dataUrl };
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeIconDisk(host, rec) {
+  try {
+    fs.mkdirSync(ICON_DIR, { recursive: true });
+    const file = iconFile(host);
+    const tmp = file + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ host, at: rec.at, type: rec.type, dataUrl: rec.dataUrl }), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (_) {}
+}
+
+// 按文件头识别真实图片，拒绝把 HTML 错误页 / JSON 当成图标
+function sniffIconMime(buf, ctype) {
+  if (!buf || buf.length < 6) return '';
+  const ct = String(ctype || '').toLowerCase();
+  if (/^(text\/|application\/(json|xml|javascript|xhtml))/i.test(ct)) return '';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a) {
+    if (buf.length < 24 || buf.toString('ascii', 12, 16) !== 'IHDR') return '';
+    const w = buf.readUInt32BE(16);
+    const h = buf.readUInt32BE(20);
+    if (!w || !h || w > 512 || h > 512) return '';
+    // Vaultwarden 找不到站点时返回内置的 19x19 灰色地球占位图：视为“没有图标”
+    if (w === 19 && h === 19 && buf.length < 1024) return '';
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a') return 'image/gif';
+  if (buf.length >= 6 && buf.readUInt16LE(0) === 0 && buf.readUInt16LE(2) === 1 && buf.readUInt16LE(4) > 0) return 'image/x-icon';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 26 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  return '';
+}
+
+function fetchIconReq(u, ca, redirects, deadline) {
+  return new Promise((resolve) => {
+    const left = deadline - Date.now();
+    if (left <= 0) return resolve({ kind: 'timeout' });
+    const mod = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    let req = null;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => {
+      try { if (req) req.destroy(); } catch (_) {}
+      finish({ kind: 'timeout' });
+    }, left);
+    const opts = { method: 'GET', headers: { Accept: 'image/*' }, timeout: left };
+    if (u.protocol === 'https:' && ca) opts.ca = ca;
+    try {
+      req = mod.request(u, opts, (res) => {
+        const code = res.statusCode || 0;
+        if (code >= 300 && code < 400 && res.headers && res.headers.location && redirects < ICON_MAX_REDIRECTS) {
+          let next = null;
+          try { next = new URL(String(res.headers.location), u); } catch (_) {}
+          res.resume();
+          if (!next || (next.protocol !== 'https:' && next.protocol !== 'http:')) return finish({ kind: 'bad' });
+          settled = true;
+          clearTimeout(timer);
+          fetchIconReq(next, ca, redirects + 1, deadline).then(resolve);
+          return;
+        }
+        if (code !== 200) {
+          res.resume();
+          return finish({ kind: code === 404 || code === 204 ? 'notfound' : code >= 500 ? 'network' : 'bad' });
+        }
+        const chunks = [];
+        let size = 0;
+        res.on('data', (c) => {
+          if (settled) return;
+          size += c.length;
+          if (size > ICON_MAX_BYTES) {
+            try { res.destroy(); req.destroy(); } catch (_) {}
+            finish({ kind: 'toolarge' });
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on('end', () => finish({ kind: 'ok', buf: Buffer.concat(chunks), ctype: res.headers && res.headers['content-type'] }));
+        res.on('error', () => finish({ kind: 'network' }));
+        res.on('aborted', () => finish({ kind: 'network' }));
+      });
+    } catch (_) {
+      return finish({ kind: 'bad' });
+    }
+    req.on('error', (e) => finish({ kind: e && (e.code === 'ETIMEDOUT' || /timeout/i.test(e.message || '')) ? 'timeout' : 'network' }));
+    req.on('timeout', () => {
+      try { req.destroy(); } catch (_) {}
+      finish({ kind: 'timeout' });
+    });
+    req.end();
+  });
+}
+
+function iconSlot(fn) {
+  return new Promise((resolve) => {
+    const run = () => {
+      iconActive++;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, () => resolve({ kind: 'network' }))
+        .finally(() => {
+          iconActive--;
+          const next = iconQueue.shift();
+          if (next) next();
+        });
+    };
+    if (iconActive < ICON_MAX_PARALLEL) run();
+    else iconQueue.push(run);
+  });
+}
+
+async function fetchIcon(host, s) {
+  let base = null;
+  try { base = new URL(s.serverUrl); } catch (_) { return { kind: 'bad' }; }
+  if (base.protocol !== 'https:' && base.protocol !== 'http:') return { kind: 'bad' };
+  let u = null;
+  try { u = new URL('/icons/' + encodeURIComponent(host) + '/icon.png', base.origin); } catch (_) { return { kind: 'bad' }; }
+  let ca;
+  if (base.protocol === 'https:') {
+    try { ca = tls.rootCertificates.slice(); } catch (_) { ca = undefined; }
+    if (ca && s.caPath && exists(s.caPath)) {
+      try { ca = ca.concat([fs.readFileSync(s.caPath, 'utf8')]); } catch (_) {}
+    }
+  }
+  const deadline = Date.now() + ICON_TIMEOUT_MS;
+  const r = await fetchIconReq(u, ca, 0, deadline);
+  if (!r || r.kind !== 'ok') return r || { kind: 'bad' };
+  const mime = sniffIconMime(r.buf, r.ctype);
+  if (!mime) return { kind: 'bad' };
+  return { kind: 'ok', type: mime, dataUrl: 'data:' + mime + ';base64,' + r.buf.toString('base64') };
+}
+
+async function iconFor(hostRaw) {
+  const host = iconHostOf(hostRaw);
+  if (!host) return { url: '', retry: false };
+  const s = readSettings();
+  if (!s.serverUrl) return { url: '', retry: false };
+  const now = Date.now();
+  const mem = iconMem.get(host) || readIconDisk(host);
+  if (mem && typeof mem.at === 'number' && now - mem.at < ICON_TTL_MS) {
+    iconMem.set(host, mem);
+    return { url: mem.dataUrl, retry: false };
+  }
+  const failed = iconFail.get(host);
+  if (failed && now - failed.at < ICON_FAIL_TTL_MS) {
+    if (mem) return { url: mem.dataUrl, retry: false }; // 过期旧图兜底
+    return { url: '', retry: !!failed.retry };
+  }
+  let task = iconInflight.get(host);
+  if (!task) {
+    task = iconSlot(() => fetchIcon(host, s))
+      .then((r) => {
+        if (r && r.kind === 'ok' && r.dataUrl) {
+          const rec = { at: Date.now(), type: r.type, dataUrl: r.dataUrl };
+          iconMem.set(host, rec);
+          writeIconDisk(host, rec);
+          iconFail.delete(host);
+          return { url: rec.dataUrl, retry: false };
+        }
+        if (mem) return { url: mem.dataUrl, retry: false }; // 刷新失败时保留过期旧图
+        const retry = !!(r && (r.kind === 'timeout' || r.kind === 'network'));
+        iconFail.set(host, { at: Date.now(), retry });
+        return { url: '', retry };
+      })
+      .catch(() => {
+        if (mem) return { url: mem.dataUrl, retry: false };
+        iconFail.set(host, { at: Date.now(), retry: true });
+        return { url: '', retry: true };
+      });
+    const wrapped = task.finally(() => { iconInflight.delete(host); });
+    iconInflight.set(host, wrapped);
+    return wrapped;
+  }
+  return task;
 }
 
 /* ---------------- CLI 定位（不自动下载，只探测/由用户指定） ---------------- */
@@ -554,7 +800,18 @@ const apiSurface = {
 
   saveSettings(patch) {
     saveSettings(patch || {});
+    iconFail.clear();
     return apiSurface.settings();
+  },
+
+  // 列表里的网站图标：返回 { url: dataURL, retry }；取不到 url 为空字符串
+  async iconFor(host) {
+    try {
+      const r = await iconFor(host);
+      return { url: (r && r.url) || '', retry: !!(r && r.retry) };
+    } catch (_) {
+      return { url: '', retry: false };
+    }
   },
 
   detectCli() {

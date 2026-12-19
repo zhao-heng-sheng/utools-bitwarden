@@ -568,13 +568,122 @@ function measureRowH(box) {
   return rowH || 56;
 }
 
+/* ---------- 网站 favicon：登录条目按域名取图标，取不到显示默认轻线钥匙 ---------- */
+function siteHostOf(item) {
+  if (!item || item.type !== 1 || state.trashView) return '';
+  const uris = item.login && Array.isArray(item.login.uris) ? item.login.uris : [];
+  for (let i = 0; i < uris.length; i++) {
+    const entry = uris[i];
+    const raw = entry && typeof entry === 'object' ? entry.uri : entry;
+    let s = String(raw == null ? '' : raw).trim();
+    if (!s) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+      // 已是带协议头的 URL
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+      // host:port（域名含点或 localhost）按裸主机处理；其他非网页协议跳过
+      const hp = /^([a-z][a-z0-9+.-]*):(\d+)(?:[\/?#]|$)/i.exec(s);
+      if (hp && (hp[1].includes('.') || hp[1].toLowerCase() === 'localhost')) s = 'https://' + s;
+      else continue;
+    } else {
+      s = 'https://' + s;
+    }
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;
+      let host = u.hostname.toLowerCase();
+      if (host.endsWith('.')) host = host.slice(0, -1);
+      if (host) return host;
+    } catch (_) {}
+  }
+  return '';
+}
+
+const siteIcons = new Map(); // host -> { state: 'pending' | 'ok' | 'fail', url? }
+const SITE_ICON_RETRY_MS = 7000;
+// 默认图标：选定的 Lucide key-round（ISC），描边继承主题色；在 24px 图标位内以 19px 显示。
+const DEFAULT_LOGIN_ICON = '<svg class="ic-key" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>';
+
+function paintRowIcon(row, url) {
+  const ic = row && row.querySelector ? row.querySelector('.ic') : null;
+  if (!ic || ic.querySelector('img.fav')) return;
+  ic.classList.add('has-fav');
+  const img = new Image();
+  img.className = 'fav';
+  img.alt = '';
+  img.draggable = false;
+  img.decoding = 'async';
+  img.onerror = () => {
+    // 图片解码失败：撤掉图片，把默认钥匙（或其他类型字符）亮回来，不留空白
+    try { img.remove(); ic.classList.remove('has-fav'); } catch (_) {}
+  };
+  img.src = url;
+  ic.appendChild(img);
+}
+
+function refreshHostIcons(host) {
+  const rec = siteIcons.get(host);
+  if (!rec || rec.state !== 'ok') return;
+  const rows = document.querySelectorAll('#list .row[data-host]');
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].dataset.host === host) paintRowIcon(rows[i], rec.url);
+  }
+}
+
+function requestSiteIcon(host, attempt) {
+  const cur = siteIcons.get(host);
+  if (!cur || cur.state !== 'pending') return;
+  const fail = (retry) => {
+    const now = siteIcons.get(host);
+    if (!now || now.state !== 'pending') return;
+    if (retry && !attempt) {
+      // 服务端可能还在后台抓取（首次较慢）；静默延迟重试一次，成功会回填已渲染的行
+      setTimeout(() => requestSiteIcon(host, 1), SITE_ICON_RETRY_MS);
+    } else {
+      siteIcons.set(host, { state: 'fail' });
+    }
+  };
+  let p;
+  try { p = window.vault.iconFor(host); } catch (_) { p = null; }
+  Promise.resolve(p).then((r) => {
+    const now = siteIcons.get(host);
+    if (!now || now.state !== 'pending') return;
+    const url = r && typeof r === 'object' ? r.url : '';
+    if (typeof url === 'string' && /^data:image\//i.test(url)) {
+      siteIcons.set(host, { state: 'ok', url });
+      refreshHostIcons(host);
+      return;
+    }
+    fail(!!(r && r.retry));
+  }).catch(() => fail(true));
+}
+
+function ensureSiteIcon(host) {
+  if (!host || siteIcons.has(host)) return;
+  if (!window.vault || typeof window.vault.iconFor !== 'function') return;
+  siteIcons.set(host, { state: 'pending' });
+  requestSiteIcon(host, 0);
+}
+
+function hydrateSiteIcons(box) {
+  const rows = box.querySelectorAll('.row[data-host]');
+  for (let i = 0; i < rows.length; i++) {
+    const host = rows[i].dataset.host;
+    if (!host) continue;
+    ensureSiteIcon(host);
+    const rec = siteIcons.get(host);
+    if (rec && rec.state === 'ok') paintRowIcon(rows[i], rec.url);
+  }
+}
+
 function rowHtml(item) {
-  const icon = item.type === 2 ? '▤' : item.type === 3 ? '▥' : item.type === 4 ? '☺' : '●';
+  const login = item.type === 1;
+  const icon = login ? DEFAULT_LOGIN_ICON : item.type === 2 ? '▤' : item.type === 3 ? '▥' : item.type === 4 ? '☺' : '●';
   const trashed = state.trashView;
+  const host = siteHostOf(item);
   const cls = 'row' + (item.id === state.selId ? ' active' : '') + (!trashed && item.favorite ? ' fav' : '') + (trashed ? ' trashed' : '');
   return (
-    '<div class="' + cls + '" draggable="' + (trashed ? 'false' : 'true') + '" data-id="' + esc(item.id) + '">' +
-    '<div class="ic">' + icon + '</div>' +
+    '<div class="' + cls + '" draggable="' + (trashed ? 'false' : 'true') + '" data-id="' + esc(item.id) + '"' + (host ? ' data-host="' + esc(host) + '"' : '') + '>' +
+    '<div class="ic' + (login ? ' is-key' : '') + '">' + icon + '</div>' +
     '<div class="mid"><div class="t">' + esc(item.name || '(未命名)') + '</div><div class="s">' + esc(subtitle(item)) + '</div></div>' +
     (!trashed && isPinned(item.id) ? '<div class="pin">📌</div>' : '') +
     (!trashed && item.favorite ? '<div class="star">★</div>' : '') +
@@ -608,6 +717,7 @@ function renderWindow(force) {
     (top ? '<div style="height:' + top + 'px"></div>' : '') +
     list.slice(start, end).map(rowHtml).join('') +
     (bottom ? '<div style="height:' + bottom + 'px"></div>' : '');
+  hydrateSiteIcons(box);
 }
 
 function ensureRowVisible(id) {

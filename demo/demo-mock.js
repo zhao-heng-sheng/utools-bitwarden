@@ -8,6 +8,23 @@ window.utools = {
 
 // 演示回收站：软删后条目离开正常列表，恢复后回到原分组，字段保持不变
 window.__DEMO__.trash = window.__DEMO__.trash || [];
+
+// 演示用 favicon：真实插件走服务端 /icons 接口；离线预览只给几个域名画个字母徽标，登录条目其余走默认钥匙，其他类型保留类型字符
+function demoFavBadge(letter, bg, fg) {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+    '<rect width="32" height="32" rx="7" fill="' + bg + '"/>' +
+    '<text x="16" y="22" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="700" text-anchor="middle" fill="' + fg + '">' + letter + '</text>' +
+    '</svg>';
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+const DEMO_FAVICONS = {
+  'github.com': demoFavBadge('G', '#24292f', '#ffffff'),
+  'platform.openai.com': demoFavBadge('O', '#10a37f', '#ffffff'),
+  'platform.deepseek.com': demoFavBadge('D', '#4d6bfe', '#ffffff'),
+  'gitlab.example.com': demoFavBadge('L', '#fc6d26', '#ffffff'),
+  'mail.example.com': demoFavBadge('M', '#2f6fed', '#ffffff'),
+};
 const demo = { settings: { serverUrl: 'https://vault.example.com', email: 'you@example.com', theme: 'system', rememberPassword: false, cliPath: '', caPath: '' } };
 
 window.vault = {
@@ -39,6 +56,10 @@ window.vault = {
   status: async () => ({ lastSync: new Date().toISOString(), status: 'unlocked' }),
   listAll: async () => ({ items: window.__DEMO__.items, folders: window.__DEMO__.folders, ms: 3 }),
   listTrash: async () => ({ items: window.__DEMO__.trash.slice(), ms: 2 }),
+  iconFor: async (host) => {
+    const url = DEMO_FAVICONS[String(host || '').toLowerCase()];
+    return url ? { url, retry: false } : { url: '', retry: false };
+  },
   getItem: async (id) => window.__DEMO__.items.find((i) => i.id === id),
   saveItem: async () => ({ ok: true }),
   createItem: async () => ({ ok: true, id: 'demo' }),
