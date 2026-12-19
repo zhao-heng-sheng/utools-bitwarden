@@ -1,15 +1,15 @@
 {
-  "pluginName": "bitwarden密码库",
-  "description": "面向自建 Bitwarden / Vaultwarden：查看和编辑密码库全部字段，保存即同步回服务端",
+  "pluginName": "Bitwarden 密码库助手（第三方）",
+  "description": "非官方第三方助手：面向自建 Bitwarden / Vaultwarden，查看和编辑密码库全部字段，保存即同步回服务端；与 Bitwarden, Inc. 无关联，未获其认可或背书。",
   "author": "zhao-heng-sheng",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "main": "index.html",
   "logo": "logo.png",
   "preload": "preload.js",
   "features": [
     {
       "code": "vault",
-      "explain": "自建 Bitwarden / Vaultwarden 密码库：三栏浏览、全字段编辑、保存即同步",
+      "explain": "第三方非官方助手：连接自建 Bitwarden / Vaultwarden，三栏浏览、全字段编辑、保存即同步",
       "cmds": [
         "密码库",
         "bwv"

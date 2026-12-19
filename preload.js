@@ -22,25 +22,37 @@ const os = require('node:os');
 const HOME = os.homedir();
 const DATA_DIR = path.join(HOME, '.utools-vault');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
-const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
+const LEGACY_CACHE_FILE = path.join(DATA_DIR, 'cache.json');
 const RUNTIME_FILE = path.join(DATA_DIR, 'runtime.json');
+const MANAGED_CA_FILE = path.join(DATA_DIR, 'trusted-ca.pem');
+const SYSTEM_ROOT = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+const POWERSHELL = path.join(SYSTEM_ROOT, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const CERTUTIL = path.join(SYSTEM_ROOT, 'System32', 'certutil.exe');
+const TASKKILL = path.join(SYSTEM_ROOT, 'System32', 'taskkill.exe');
 
 const HOST = '127.0.0.1';
 const PORTS = [18089, 18090, 18091, 18092];
 const MAX_BUFFER = 256 * 1024 * 1024;
 const IDLE_LOCK_MS = 5 * 60 * 1000;
 const OUT_GRACE_MS = 60 * 1000;
+const CA_PENDING_TTL_MS = 5 * 60 * 1000;
+const CA_MAX_BYTES = 128 * 1024;
 
 const DOWNLOAD_PAGE = 'https://github.com/bitwarden/cli/releases/latest';
 
 let session = null;
 let sessionAt = 0;
 let serve = null; // { port, child, token }
-let runtimePwd = ''; // 未勾「记住主密码」时的会话内密码
+let runtimePwd = ''; // 仅本次插件进程存活的主密码（绝不写盘）
+let runtimeApiKey = ''; // 仅本次插件进程存活的 API Key（绝不写盘）
 let idleTimer = null;
 let outTimer = null;
+let encryptProbe = null;
+let lastCredentialFallback = false;
+let pendingCa = null; // { id, raw, x509, info, selectedAt }
+const lockListeners = new Set();
 
-/* ---------------- 系统加密（safeStorage → DPAPI → 明文兜底） ---------------- */
+/* ---------------- 系统加密（只允许 safeStorage / Windows DPAPI） ---------------- */
 
 let safeStorage = null;
 try {
@@ -57,8 +69,9 @@ const PS_UNPROTECT =
   "$h=[Console]::In.ReadToEnd(); $s=ConvertTo-SecureString -String $h; $b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)";
 
 function dpapi(text, protect) {
+  if (process.platform !== 'win32') return '';
   try {
-    const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', protect ? PS_PROTECT : PS_UNPROTECT], {
+    const out = execFileSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', protect ? PS_PROTECT : PS_UNPROTECT], {
       input: text,
       encoding: 'utf8',
       windowsHide: true,
@@ -70,28 +83,42 @@ function dpapi(text, protect) {
   }
 }
 
-// 返回 { enc, data }，enc ∈ safe-storage | dpapi | plain
+function isEncryptedBlob(blob) {
+  return !!(blob && typeof blob === 'object' && typeof blob.data === 'string' && blob.data &&
+    (blob.enc === 'safe-storage' || blob.enc === 'dpapi'));
+}
+
+// 返回 { enc, data } | null；加密不可用时绝不退化为明文
 function seal(text) {
-  if (!text) return { enc: 'plain', data: '' };
+  const value = String(text == null ? '' : text);
+  if (!value) return null;
   if (safeStorage) {
     try {
-      return { enc: 'safe-storage', data: safeStorage.encryptString(String(text)).toString('base64') };
+      return { enc: 'safe-storage', data: safeStorage.encryptString(value).toString('base64') };
     } catch (_) {}
   }
-  const hex = dpapi(String(text), true);
+  const hex = dpapi(value, true);
   if (hex) return { enc: 'dpapi', data: hex };
-  return { enc: 'plain', data: String(text) };
+  return null;
 }
 
 function unseal(blob) {
-  if (!blob || !blob.data) return '';
+  if (!isEncryptedBlob(blob)) return '';
   try {
     if (blob.enc === 'safe-storage' && safeStorage) {
       return safeStorage.decryptString(Buffer.from(blob.data, 'base64'));
     }
     if (blob.enc === 'dpapi') return dpapi(String(blob.data), false);
   } catch (_) {}
-  return blob.enc === 'plain' ? String(blob.data) : '';
+  return '';
+}
+
+function canEncrypt() {
+  if (encryptProbe !== null) return encryptProbe;
+  const sample = 'utools-vault-encryption-probe-' + process.pid;
+  const blob = seal(sample);
+  encryptProbe = !!(blob && unseal(blob) === sample);
+  return encryptProbe;
 }
 
 /* ---------------- 配置 ---------------- */
@@ -101,17 +128,29 @@ const DEFAULTS = {
   email: '',
   clientId: '',
   cliPath: '',
+  cliHash: '',
   caPath: '',
-  rememberPassword: true,
+  rememberPassword: false,
   theme: 'system',
 };
 
-function writeCache(items, folders) {
+function purgeLegacyCache() {
+  try { fs.rmSync(LEGACY_CACHE_FILE, { force: true }); } catch (_) {}
+}
+function scrubLegacyRuntimeSecrets() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CACHE_FILE, JSON.stringify({ savedAt: Date.now(), items, folders }), 'utf8');
+    if (!fs.existsSync(RUNTIME_FILE)) return;
+    const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (!rt || typeof rt !== 'object' || Array.isArray(rt)) return;
+    if (!Object.prototype.hasOwnProperty.call(rt, 'token') && !Object.prototype.hasOwnProperty.call(rt, 'tokenAt')) return;
+    delete rt.token;
+    delete rt.tokenAt;
+    fs.writeFileSync(RUNTIME_FILE, JSON.stringify(rt), { encoding: 'utf8', mode: 0o600 });
+    try { fs.chmodSync(RUNTIME_FILE, 0o600); } catch (_) {}
   } catch (_) {}
 }
+purgeLegacyCache();
+scrubLegacyRuntimeSecrets();
 
 function readRuntime() {
   try {
@@ -133,57 +172,107 @@ function writeRuntime(patch) {
   } catch (_) {}
 }
 
-function readCache() {
-  try {
-    const obj = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8').replace(/^\uFEFF/, ''));
-    if (!obj || !Array.isArray(obj.items)) return null;
-    return { items: obj.items, folders: Array.isArray(obj.folders) ? obj.folders : [], savedAt: obj.savedAt || 0 };
-  } catch (_) {
-    return null;
-  }
-}
-
+// 读配置的同时清洗历史明文：能用当前系统加密迁移就迁移，否则丢弃，不把明文留给下一轮。
 function readSettings() {
   let obj = {};
   try {
     const raw = fs.readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') obj = parsed;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const k of Object.keys(parsed)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        obj[k] = parsed[k];
+      }
+    }
   } catch (_) {}
   const cur = Object.assign({}, DEFAULTS, obj);
-  const old = Object.assign({}, obj);
-  cur.secret = obj.secret && typeof obj.secret === 'object' ? obj.secret : undefined;
-
-  // 兼容旧版本明文配置：迁移一次，随后抹掉明文
   let dirty = false;
-  if (!old.secret && (old.masterPassword || old.clientSecret)) {
-    cur.secret = {
-      master: seal(old.masterPassword || ''),
-      apiKey: seal(old.clientSecret || ''),
-    };
-    dirty = true;
+  const secret = {};
+  const oldSecret = obj.secret && typeof obj.secret === 'object' && !Array.isArray(obj.secret) ? obj.secret : null;
+
+  for (const key of ['master', 'apiKey']) {
+    const raw = oldSecret ? oldSecret[key] : undefined;
+    if (isEncryptedBlob(raw)) {
+      secret[key] = raw;
+    } else if (raw !== undefined) {
+      dirty = true;
+      if (raw && typeof raw === 'object' && typeof raw.data === 'string' && raw.data) {
+        const migrated = seal(raw.data);
+        if (migrated) secret[key] = migrated;
+      }
+    }
   }
+
+  // 很老版本把账号凭据直接写在顶层；只在能加密时迁移，否则删除。
+  for (const [field, key] of [['masterPassword', 'master'], ['clientSecret', 'apiKey']]) {
+    if (Object.prototype.hasOwnProperty.call(obj, field)) {
+      dirty = true;
+      const value = obj[field];
+      if (typeof value === 'string' && value) {
+        const migrated = seal(value);
+        if (migrated) secret[key] = migrated;
+      }
+    }
+  }
+
+  if (Object.keys(secret).length) cur.secret = secret;
+  else delete cur.secret;
   delete cur.masterPassword;
   delete cur.clientSecret;
+
+  if (cur.rememberPassword && !canEncrypt()) {
+    cur.rememberPassword = false;
+    dirty = true;
+  }
+  if (cur.rememberPassword && !secret.master && !secret.apiKey) {
+    cur.rememberPassword = false;
+    dirty = true;
+  }
+  // 旧版的 CLI 路径没有经过新选择流程与文件完整性绑定；清除后需重新通过原生对话框选定。
+  if (cur.cliPath && !/^[a-f0-9]{64}$/i.test(cur.cliHash || '')) {
+    cur.cliPath = '';
+    cur.cliHash = '';
+    dirty = true;
+  }
+  // 旧版可手填任意 CA 路径；只接受新流程确认后复制到托管位置的证书。
+  if (cur.caPath && cur.caPath !== MANAGED_CA_FILE) {
+    cur.caPath = '';
+    dirty = true;
+  }
   if (dirty) {
     try { writeSettingsFile(cur); } catch (_) {}
   }
-  if (cur.secret === undefined) delete cur.secret;
   return cur;
 }
 
+// 最后一道落盘闸门：不论调用方拼出什么，只允许加密后的已知凭据字段进入磁盘。
 function writeSettingsFile(next) {
+  const out = Object.assign({}, next || {});
+  delete out.masterPassword;
+  delete out.clientSecret;
+  delete out.token;
+  delete out.tokenAt;
+  const clean = {};
+  const rawSecret = out.secret && typeof out.secret === 'object' ? out.secret : null;
+  if (rawSecret) {
+    for (const key of ['master', 'apiKey']) {
+      if (isEncryptedBlob(rawSecret[key])) clean[key] = { enc: rawSecret[key].enc, data: rawSecret[key].data };
+    }
+  }
+  if (Object.keys(clean).length) out.secret = clean;
+  else delete out.secret;
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const body = JSON.stringify(next, null, 2);
+  const body = JSON.stringify(out, null, 2);
   fs.writeFileSync(SETTINGS_FILE, body, { encoding: 'utf8', mode: 0o600 });
   try { fs.chmodSync(SETTINGS_FILE, 0o600); } catch (_) {}
-  return next;
+  return out;
 }
 
 function secretOf(key) {
   const s = readSettings();
+  if (!s.rememberPassword) return '';
   const blob = s.secret && s.secret[key];
-  return blob ? unseal(blob) : '';
+  return isEncryptedBlob(blob) ? unseal(blob) : '';
 }
 
 function stopServe() {
@@ -193,32 +282,118 @@ function stopServe() {
   sessionAt = 0;
 }
 
-function saveSettings(patch) {
+function clearRuntimeSecrets() {
+  runtimePwd = '';
+  runtimeApiKey = '';
+  pendingCa = null;
+  iconMem.clear();
+  iconFail.clear();
+}
+
+function saveSettingsInternal(patch, opts) {
+  const options = opts || {};
+  lastCredentialFallback = false;
   const cur = readSettings();
-  const p = patch || {};
-  const next = Object.assign({}, cur, p);
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const next = Object.assign({}, cur);
   delete next.secret;
-  delete next.masterPassword;
-  delete next.clientSecret;
-  const secret = Object.assign({}, cur.secret || {});
+  const secret = {};
+  for (const key of ['master', 'apiKey']) {
+    if (isEncryptedBlob(cur.secret && cur.secret[key])) secret[key] = cur.secret[key];
+  }
+  const encrypted = canEncrypt();
 
-  if (typeof p.masterPassword === 'string' && p.masterPassword !== '') {
-    secret.master = seal(p.masterPassword);
-    if (!p.rememberPassword && p.rememberPassword !== undefined) runtimePwd = p.masterPassword;
+  if (Object.prototype.hasOwnProperty.call(p, 'serverUrl')) {
+    const raw = String(p.serverUrl == null ? '' : p.serverUrl).trim().replace(/\/+$/, '');
+    if (raw) {
+      let u;
+      try { u = new URL(raw); } catch (_) { throw new Error('服务端地址格式不正确'); }
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || u.search || u.hash) {
+        throw new Error('服务端地址只支持 http/https，且不能包含认证信息、查询参数或片段');
+      }
+      next.serverUrl = u.href.replace(/\/+$/, '');
+    } else next.serverUrl = '';
   }
-  if (typeof p.clientSecret === 'string') {
-    secret.apiKey = p.clientSecret ? seal(p.clientSecret) : { enc: 'plain', data: '' };
+  if (Object.prototype.hasOwnProperty.call(p, 'email')) next.email = String(p.email == null ? '' : p.email).trim();
+  if (Object.prototype.hasOwnProperty.call(p, 'clientId')) next.clientId = String(p.clientId == null ? '' : p.clientId).trim();
+  if (Object.prototype.hasOwnProperty.call(p, 'theme')) {
+    next.theme = ['system', 'light', 'dark'].indexOf(p.theme) >= 0 ? p.theme : 'system';
   }
-  if (next.rememberPassword === false) {
-    secret.master = { enc: 'plain', data: '' };
-    secret.apiKey = { enc: 'plain', data: '' };
+  if (Object.prototype.hasOwnProperty.call(p, 'rememberPassword')) next.rememberPassword = !!p.rememberPassword;
+  if (options.allowCli && Object.prototype.hasOwnProperty.call(p, 'cliPath')) {
+    const bin = String(p.cliPath || '');
+    if (bin && !/\.exe$/i.test(bin)) throw new Error('Bitwarden CLI 只接受 bw.exe');
+    next.cliPath = bin;
+    next.cliHash = /^[a-f0-9]{64}$/i.test(String(p.cliHash || '')) ? String(p.cliHash).toLowerCase() : '';
   }
-  next.secret = secret;
+  if (options.allowCa && Object.prototype.hasOwnProperty.call(p, 'caPath')) next.caPath = String(p.caPath || '');
 
+  let remember = !!next.rememberPassword;
+  const hasNewPwd = typeof p.masterPassword === 'string' && p.masterPassword !== '';
+  const hasNewApi = typeof p.clientSecret === 'string';
+  if (hasNewPwd) runtimePwd = p.masterPassword;
+  if (hasNewApi) runtimeApiKey = p.clientSecret;
+
+  if (remember && !encrypted) {
+    lastCredentialFallback = hasNewPwd || hasNewApi || p.rememberPassword === true;
+    remember = false;
+  }
+  const dropAllPersistence = () => {
+    if (isEncryptedBlob(secret.master) && !runtimePwd) runtimePwd = unseal(secret.master) || '';
+    if (isEncryptedBlob(secret.apiKey) && !runtimeApiKey) runtimeApiKey = unseal(secret.apiKey) || '';
+    delete secret.master;
+    delete secret.apiKey;
+    remember = false;
+  };
+
+  if (!remember) {
+    // 取消记住时，先把此前保存的凭据解到内存，供本次会话继续使用，然后清盘。
+    if (isEncryptedBlob(secret.master)) {
+      const old = unseal(secret.master) || '';
+      if (!runtimePwd) runtimePwd = old;
+    }
+    if (isEncryptedBlob(secret.apiKey)) {
+      const old = unseal(secret.apiKey) || '';
+      if (!runtimeApiKey) runtimeApiKey = old;
+    }
+    delete secret.master;
+    delete secret.apiKey;
+  } else {
+    if (hasNewPwd) {
+      const blob = seal(p.masterPassword);
+      if (blob) secret.master = blob;
+      else { lastCredentialFallback = true; dropAllPersistence(); }
+    }
+    if (remember && !secret.master && runtimePwd) {
+      const blob = seal(runtimePwd);
+      if (blob) secret.master = blob;
+      else { lastCredentialFallback = true; dropAllPersistence(); }
+    }
+    if (remember && hasNewApi) {
+      if (runtimeApiKey) {
+        const blob = seal(runtimeApiKey);
+        if (blob) secret.apiKey = blob;
+        else { lastCredentialFallback = true; dropAllPersistence(); }
+      } else delete secret.apiKey;
+    }
+    if (remember && !secret.apiKey && runtimeApiKey) {
+      const blob = seal(runtimeApiKey);
+      if (blob) secret.apiKey = blob;
+      else { lastCredentialFallback = true; dropAllPersistence(); }
+    }
+    if (remember && !secret.master && !secret.apiKey) remember = false;
+  }
+
+  next.rememberPassword = remember && encrypted;
+  if (Object.keys(secret).length) next.secret = secret;
+  else delete next.secret;
   writeSettingsFile(next);
-  if (typeof p.masterPassword === 'string' && p.masterPassword !== '') runtimePwd = p.masterPassword;
   stopServe();
   return next;
+}
+
+function saveSettings(patch) {
+  return saveSettingsInternal(patch, {});
 }
 
 /* ---------------- 网站 favicon（服务端 /icons 接口 + 本地缓存） ----------------
@@ -275,9 +450,13 @@ function iconFile(host) {
 
 function readIconDisk(host) {
   try {
-    const o = JSON.parse(fs.readFileSync(iconFile(host), 'utf8'));
+    const file = iconFile(host);
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 800 * 1024) return null;
+    const o = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!o || o.host !== host) return null;
-    if (typeof o.dataUrl !== 'string' || !/^data:image\//i.test(o.dataUrl)) return null;
+    if (typeof o.dataUrl !== 'string' || o.dataUrl.length > 700 * 1024) return null;
+    if (!/^data:image\/(png|jpeg|gif|x-icon|webp|bmp);base64,[a-z0-9+/=]+$/i.test(o.dataUrl)) return null;
     if (!o.at || !o.type) return null;
     return { at: o.at, type: o.type, dataUrl: o.dataUrl };
   } catch (_) {
@@ -317,8 +496,24 @@ function sniffIconMime(buf, ctype) {
   return '';
 }
 
-function fetchIconReq(u, ca, redirects, deadline) {
+function sameIconOrigin(u, origin) {
+  return !!(u && origin && (u.protocol === 'https:' || u.protocol === 'http:') &&
+    !u.username && !u.password && u.origin === origin);
+}
+
+function safeIconOrigin(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return '';
+    return u.origin;
+  } catch (_) {
+    return '';
+  }
+}
+
+function fetchIconReq(u, ca, origin, redirects, deadline) {
   return new Promise((resolve) => {
+    if (!sameIconOrigin(u, origin)) return resolve({ kind: 'unsafe' });
     const left = deadline - Date.now();
     if (left <= 0) return resolve({ kind: 'timeout' });
     const mod = u.protocol === 'https:' ? https : http;
@@ -343,10 +538,11 @@ function fetchIconReq(u, ca, redirects, deadline) {
           let next = null;
           try { next = new URL(String(res.headers.location), u); } catch (_) {}
           res.resume();
-          if (!next || (next.protocol !== 'https:' && next.protocol !== 'http:')) return finish({ kind: 'bad' });
+          // 重定向只允许留在用户配置的服务器同源；跨源、降级、带凭据一律拒绝。
+          if (!sameIconOrigin(next, origin)) return finish({ kind: 'unsafe' });
           settled = true;
           clearTimeout(timer);
-          fetchIconReq(next, ca, redirects + 1, deadline).then(resolve);
+          fetchIconReq(next, ca, origin, redirects + 1, deadline).then(resolve);
           return;
         }
         if (code !== 200) {
@@ -402,9 +598,11 @@ function iconSlot(fn) {
 async function fetchIcon(host, s) {
   let base = null;
   try { base = new URL(s.serverUrl); } catch (_) { return { kind: 'bad' }; }
-  if (base.protocol !== 'https:' && base.protocol !== 'http:') return { kind: 'bad' };
+  if ((base.protocol !== 'https:' && base.protocol !== 'http:') || base.username || base.password) return { kind: 'unsafe' };
+  const origin = base.origin;
   let u = null;
-  try { u = new URL('/icons/' + encodeURIComponent(host) + '/icon.png', base.origin); } catch (_) { return { kind: 'bad' }; }
+  try { u = new URL('/icons/' + encodeURIComponent(host) + '/icon.png', origin); } catch (_) { return { kind: 'bad' }; }
+  if (!sameIconOrigin(u, origin)) return { kind: 'unsafe' };
   let ca;
   if (base.protocol === 'https:') {
     try { ca = tls.rootCertificates.slice(); } catch (_) { ca = undefined; }
@@ -413,7 +611,7 @@ async function fetchIcon(host, s) {
     }
   }
   const deadline = Date.now() + ICON_TIMEOUT_MS;
-  const r = await fetchIconReq(u, ca, 0, deadline);
+  const r = await fetchIconReq(u, ca, origin, 0, deadline);
   if (!r || r.kind !== 'ok') return r || { kind: 'bad' };
   const mime = sniffIconMime(r.buf, r.ctype);
   if (!mime) return { kind: 'bad' };
@@ -425,6 +623,12 @@ async function iconFor(hostRaw) {
   if (!host) return { url: '', retry: false };
   const s = readSettings();
   if (!s.serverUrl) return { url: '', retry: false };
+  const origin = safeIconOrigin(s.serverUrl);
+  if (!origin) {
+    iconMem.delete(host);
+    try { fs.rmSync(iconFile(host), { force: true }); } catch (_) {}
+    return { url: '', retry: false };
+  }
   const now = Date.now();
   const mem = iconMem.get(host) || readIconDisk(host);
   if (mem && typeof mem.at === 'number' && now - mem.at < ICON_TTL_MS) {
@@ -440,6 +644,13 @@ async function iconFor(hostRaw) {
   if (!task) {
     task = iconSlot(() => fetchIcon(host, s))
       .then((r) => {
+        if (r && r.kind === 'unsafe') {
+          // 服务端地址或重定向越界：不采用抓回的字节，也不保留旧图标/磁盘缓存。
+          iconMem.delete(host);
+          try { fs.rmSync(iconFile(host), { force: true }); } catch (_) {}
+          iconFail.set(host, { at: Date.now(), retry: false });
+          return { url: '', retry: false };
+        }
         if (r && r.kind === 'ok' && r.dataUrl) {
           const rec = { at: Date.now(), type: r.type, dataUrl: r.dataUrl };
           iconMem.set(host, rec);
@@ -464,7 +675,7 @@ async function iconFor(hostRaw) {
   return task;
 }
 
-/* ---------------- CLI 定位（不自动下载，只探测/由用户指定） ---------------- */
+/* ---------------- CLI 定位（不自动下载；只接受用户选定且完整性匹配的文件） ---------------- */
 
 function exists(p) {
   try { return !!p && fs.statSync(p).isFile(); } catch (_) { return false; }
@@ -473,12 +684,15 @@ function exists(p) {
 function detectCli() {
   const s = readSettings();
   const cands = [];
-  if (s.cliPath) cands.push(s.cliPath);
-  if (process.env.BW_CLI_PATH) cands.push(process.env.BW_CLI_PATH);
-  try {
-    const where = execFileSync('where', ['bw'], { encoding: 'utf8', windowsHide: true });
-    where.split(/\r?\n/).filter(Boolean).forEach((p) => cands.push(p.trim()));
-  } catch (_) {}
+  // 真正可执行的 CLI 只来自用户通过原生对话框选定并验签的 .exe；
+  // 下面的常见位置仅用于界面提示，环境变量/where/PATH 不能注入可执行文件。
+  let selected = '';
+  if (/\.exe$/i.test(s.cliPath || '') && /^[a-f0-9]{64}$/i.test(s.cliHash || '') && exists(s.cliPath)) {
+    try {
+      const real = fs.realpathSync(s.cliPath);
+      if (/\.exe$/i.test(real) && fileSha256Sync(real) === s.cliHash.toLowerCase()) selected = real;
+    } catch (_) {}
+  }
   const env = process.env;
   [
     path.join(env.LOCALAPPDATA || '', 'Bitwarden CLI', 'bw.exe'),
@@ -487,36 +701,107 @@ function detectCli() {
     path.join(HOME, 'AppData', 'Local', 'Bitwarden CLI', 'bw.exe'),
     path.join(HOME, '.utools-vault', 'bin', 'bw.exe'),
   ].forEach((p) => cands.push(p));
-  // 优先真正的 .exe：.cmd/.bat 只是转发脚本，execFile 不能直接跑
-  const alive = cands.filter((p) => exists(p));
-  const rank = (p) => (/\.exe$/i.test(p) ? 2 : 1);
-  alive.sort((a, b) => rank(b) - rank(a));
-  return { path: alive[0] || '', candidates: cands.filter(Boolean) };
+  const hints = cands.filter((p) => /\.exe$/i.test(p) && exists(p));
+  return { path: selected, candidates: hints };
 }
 
 function cliPath() {
   const p = detectCli().path;
-  if (!p) throw new Error('找不到 Bitwarden CLI（bw.exe）。请先按官方文档安装，再到「设置」里选它。');
+  if (!p) throw new Error('还没有选定可用的 Bitwarden CLI（bw.exe）。请到「设置」里用原生选择框选定 bw.exe。');
   return p;
 }
 
 function cliEnv(extra) {
   const s = readSettings();
-  const env = Object.assign({}, process.env, extra || {});
+  const env = Object.assign({}, process.env);
+  // 清掉从父进程意外继承的凭据，只允许本次 cli()/spawnServe() 显式传入。
+  delete env.BW_PASSWORD;
+  delete env.BW_SESSION;
+  delete env.BW_CLIENTID;
+  delete env.BW_CLIENTSECRET;
+  Object.assign(env, extra || {});
   if (s.caPath && exists(s.caPath)) env.NODE_EXTRA_CA_CERTS = s.caPath;
   else delete env.NODE_EXTRA_CA_CERTS;
   return env;
+}
+
+function runFile(bin, args, options) {
+  return new Promise((resolve, reject) => {
+    const opts = Object.assign({ windowsHide: true, encoding: 'utf8', timeout: 20000, maxBuffer: MAX_BUFFER }, options || {});
+    execFile(bin, args, opts, (err, stdout, stderr) => {
+      if (err) {
+        const e = new Error(String(stderr || stdout || err.message || err).trim().slice(0, 400));
+        e.code = err.code;
+        reject(e);
+        return;
+      }
+      resolve({ stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+}
+
+const cliHashCache = new Map();
+function fileSha256Sync(file) {
+  const st = fs.statSync(file);
+  if (!st.isFile()) throw new Error('不是文件');
+  const key = path.resolve(file).toLowerCase() + '|' + st.size + '|' + st.mtimeMs;
+  if (cliHashCache.has(key)) return cliHashCache.get(key);
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  cliHashCache.set(key, hash);
+  return hash;
+}
+
+async function verifyCliBinary(input) {
+  let real = '';
+  try {
+    if (typeof input !== 'string' || !path.isAbsolute(input)) return { ok: false, message: '请选择一个绝对路径下的 bw.exe' };
+    if (!/\.exe$/i.test(input)) return { ok: false, message: '只接受 .exe，拒绝 .cmd/.bat/.ps1 等转发脚本' };
+    const st = fs.statSync(input);
+    if (!st.isFile()) return { ok: false, message: '所选路径不是文件' };
+    real = fs.realpathSync(input);
+    if (!/\.exe$/i.test(real)) return { ok: false, message: '重解析后的目标不是 .exe' };
+  } catch (_) {
+    return { ok: false, message: '所选文件不存在或无法读取' };
+  }
+
+  // 先验 Windows Authenticode 与发行者，再执行任何代码；未验过不跑 --version。
+  try {
+    const ps = [
+      "$ErrorActionPreference='Stop'",
+      '$s=Get-AuthenticodeSignature -LiteralPath $env:BW_VERIFY_BIN',
+      "if($null -eq $s -or $null -eq $s.SignerCertificate){throw 'no signer'}",
+      '$o=[ordered]@{ status=[string]$s.Status; subject=[string]$s.SignerCertificate.Subject }',
+      '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
+    ].join('; ');
+    const sigOut = await runFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      env: Object.assign({}, process.env, { BW_VERIFY_BIN: real }),
+      timeout: 20000,
+    });
+    const sig = JSON.parse(String(sigOut.stdout || '').trim());
+    if (!sig || sig.status !== 'Valid') return { ok: false, message: 'bw.exe 的 Authenticode 签名无效或不受当前系统信任' };
+    const subject = String(sig.subject || '');
+    if (!/CN\s*=\s*"?Bitwarden,?\s+Inc\.?"?(?:\s*,|\s*$)/i.test(subject)) {
+      return { ok: false, message: 'bw.exe 的签名发行者不是 Bitwarden Inc.：' + subject.slice(0, 120) };
+    }
+    const verOut = await runFile(real, ['--version'], { timeout: 15000 });
+    const version = String(verOut.stdout || '').trim();
+    if (!/^\d+\.\d+\.\d+/.test(version)) return { ok: false, message: 'bw.exe --version 返回异常：' + version.slice(0, 120) };
+    const sha256 = fileSha256Sync(real);
+    return { ok: true, path: real, version, subject, sha256 };
+  } catch (e) {
+    return { ok: false, message: '无法验证 bw.exe 的签名或版本：' + (e && e.message || e) };
+  }
 }
 
 /* ---------------- CLI ---------------- */
 function cli(args, extraEnv) {
   return new Promise((resolve, reject) => {
     const bin = cliPath();
-    const needsShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+    if (!/\.exe$/i.test(bin)) return reject(new Error('拒绝执行非 .exe 的 CLI 路径'));
     execFile(
       bin,
       args,
-      { env: cliEnv(extraEnv), maxBuffer: MAX_BUFFER, windowsHide: true, encoding: 'utf8', shell: needsShell },
+      { env: cliEnv(extraEnv), maxBuffer: MAX_BUFFER, windowsHide: true, encoding: 'utf8', timeout: 120000 },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(((stderr || stdout || err.message) + '').trim()));
         resolve(stdout);
@@ -531,6 +816,12 @@ function masterPassword() {
   return secretOf('master') || runtimePwd || '';
 }
 
+function apiKey() {
+  const s = readSettings();
+  if (!s.rememberPassword) return runtimeApiKey || '';
+  return secretOf('apiKey') || runtimeApiKey || '';
+}
+
 function armIdle() {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
@@ -541,10 +832,12 @@ function armIdle() {
 }
 
 async function lockNow() {
-  const had = !!session || !!serve;
   stopServe();
-  if (had) {
-    try { await cli(['lock']); } catch (_) {}
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  if (outTimer) { clearTimeout(outTimer); outTimer = null; }
+  clearRuntimeSecrets();
+  for (const cb of lockListeners) {
+    try { cb(); } catch (_) {}
   }
   return { ok: true };
 }
@@ -574,11 +867,12 @@ async function unlock(force) {
     session = await doUnlock();
   } catch (e) {
     if (/not logged in/i.test(e.message)) {
-      const apiKey = secretOf('apiKey');
-      if (s.email && apiKey) {
-        await cli(['login', '--apikey'], { BW_CLIENTID: s.clientId || '', BW_CLIENTSECRET: apiKey });
+      const key = apiKey();
+      if (s.email && key) {
+        await cli(['login', '--apikey'], { BW_CLIENTID: s.clientId || '', BW_CLIENTSECRET: key });
       } else if (s.email) {
-        await cli(['login', s.email, pwd, '--raw']);
+        // 密码只走环境变量，不出现在命令行参数或进程列表里。
+        await cli(['login', s.email, '--passwordenv', 'BW_PASSWORD', '--raw'], { BW_PASSWORD: pwd });
       } else {
         throw new Error('未登录 Bitwarden CLI，且没有可用的登录凭据。');
       }
@@ -640,15 +934,66 @@ function tcpBusy(port, ms) {
 function killTree(child) {
   if (!child || !child.pid) return;
   try { child.kill(); } catch (_) {}
-  try { spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (_) {}
+  try { spawn(TASKKILL, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (_) {}
+}
+
+function normExe(p) {
+  try { return path.resolve(String(p || '').replace(/^\\\\\?\\/, '')).toLowerCase(); } catch (_) { return ''; }
+}
+
+function inspectOwnedProcess(pid, port) {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') return resolve(null);
+    const ps = [
+      "$ErrorActionPreference='Stop'",
+      '$checkPid=[int]$env:BW_CHECK_PID',
+      '$checkPort=[int]$env:BW_CHECK_PORT',
+      "$p=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $checkPid)",
+      'if($null -eq $p){exit 2}',
+      '$tcp=@(Get-NetTCPConnection -State Listen -LocalPort $checkPort -ErrorAction Stop | Where-Object { $_.OwningProcess -eq $checkPid })',
+      '$created=[DateTimeOffset]$p.CreationDate',
+      '$o=[ordered]@{ pid=[int]$p.ProcessId; exe=[string]$p.ExecutablePath; cmd=[string]$p.CommandLine; startMs=$created.ToUnixTimeMilliseconds(); listening=($tcp.Count -gt 0) }',
+      '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
+    ].join('; ');
+    execFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      env: Object.assign({}, process.env, { BW_CHECK_PID: String(pid), BW_CHECK_PORT: String(port) }),
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15000,
+      maxBuffer: 64 * 1024,
+    }, (err, stdout) => {
+      if (err) return resolve(null);
+      try { resolve(JSON.parse(String(stdout || '').trim())); } catch (_) { resolve(null); }
+    });
+  });
 }
 
 async function killStaleServe(rt) {
   try {
-    if (!rt || !rt.pid) return;
-    if (!(await tcpBusy(rt.port || 0))) return;
-    spawn('taskkill', ['/PID', String(rt.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    await new Promise((r) => setTimeout(r, 300));
+    if (!rt) return;
+    const pid = Number(rt.pid);
+    const port = Number(rt.port);
+    const startedAt = Number(rt.startedAt);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+    if (PORTS.indexOf(port) < 0 || !Number.isFinite(startedAt) || !rt.exe) return;
+    const selected = detectCli().path;
+    if (!selected || normExe(rt.exe) !== normExe(selected)) return;
+    if (!(await tcpBusy(port))) return;
+    // runtime.json 只是线索：必须同时核对 PID 对应的真实可执行文件、命令行端口/主机、
+    // 进程创建时间与端口占用者，全部吻合才可能清理旧 bw serve 进程树。
+    const info = await inspectOwnedProcess(pid, port);
+    if (!info || Number(info.pid) !== pid || !info.listening) return;
+    if (!info.exe || normExe(info.exe) !== normExe(selected)) return;
+    if (!Number.isFinite(Number(info.startMs)) || Math.abs(Number(info.startMs) - startedAt) > 15000) return;
+    const cmd = String(info.cmd || '');
+    if (!/(?:^|\s)serve(?:\s|$)/i.test(cmd)) return;
+    if (!new RegExp('--port\\s+"?' + port + '(?=\\s|"|$)', 'i').test(cmd)) return;
+    if (!/--host(?:name)?\s+"?127\.0\.0\.1(?=\s|"|$)/i.test(cmd)) return;
+    await new Promise((resolve) => {
+      try { execFile(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => resolve()); }
+      catch (_) { resolve(); }
+    });
+    for (let i = 0; i < 8 && (await tcpBusy(port)); i++) await new Promise((r) => setTimeout(r, 150));
   } catch (_) {}
 }
 
@@ -656,19 +1001,22 @@ async function spawnServe(order, token, rt) {
   await killStaleServe(rt);
   for (const port of order) {
     if (await tcpBusy(port)) continue;
-    const child = spawn(cliPath(), ['serve', '--port', String(port), '--hostname', HOST], {
+    const bin = cliPath();
+    const startedAt = Date.now();
+    const child = spawn(bin, ['serve', '--port', String(port), '--hostname', HOST], {
       env: cliEnv({ BW_SESSION: token }),
       stdio: 'ignore',
       windowsHide: true,
       detached: true,
     });
+    child.on('error', () => {});
     try { child.unref(); } catch (_) {}
     child.on('exit', () => {
       if (serve && serve.child === child) serve = null;
     });
     if (await waitReady(port, token, 15000)) {
       serve = { port, child, token };
-      writeRuntime({ port, pid: child.pid, lastServe: Date.now() });
+      writeRuntime({ port, pid: child.pid, exe: bin, startedAt, lastServe: Date.now() });
       return port;
     }
     killTree(child);
@@ -761,6 +1109,29 @@ async function api(method, urlPath, body, retried) {
   return parsed || {};
 }
 
+// 条目写入前清理未知原型键，递归只保留 JSON 数据，避免 __proto__ 一类键污染对象。
+function cleanJsonValue(v, depth) {
+  if (depth > 32) return undefined;
+  if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (Array.isArray(v)) {
+    return v.map((x) => {
+      const c = cleanJsonValue(x, depth + 1);
+      return c === undefined ? null : c;
+    });
+  }
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      const c = cleanJsonValue(v[k], depth + 1);
+      if (c !== undefined) out[k] = c;
+    }
+    return out;
+  }
+  return undefined;
+}
+
 function unwrap(o) {
   let cur = o;
   for (let i = 0; i < 4; i++) {
@@ -771,35 +1142,72 @@ function unwrap(o) {
   return cur;
 }
 
+/* ---------------- CA 证书（只读取、展示、导入用户明确选中的本地文件） ---------------- */
+
+function loadCertificateFile(file) {
+  if (!file || !exists(file)) throw new Error('证书文件不存在');
+  const st = fs.statSync(file);
+  if (!st.isFile() || st.size <= 0 || st.size > CA_MAX_BYTES) throw new Error('证书文件为空或超过 128 KB');
+  const buf = fs.readFileSync(file);
+  const x509 = new crypto.X509Certificate(buf);
+  if (x509.ca === false) throw new Error('所选文件不是 CA 证书（Basic Constraints 未标记 CA）');
+  const raw = Buffer.from(x509.raw);
+  const fp = crypto.createHash('sha256').update(raw).digest('hex').toUpperCase();
+  const fingerprintSha256 = fp.match(/.{2}/g).join(':');
+  const info = {
+    fingerprintSha256,
+    subject: x509.subject,
+    issuer: x509.issuer,
+    validFrom: x509.validFrom,
+    validTo: x509.validTo,
+    serialNumber: x509.serialNumber,
+    sourceName: path.basename(file),
+  };
+  return { raw, x509, info };
+}
+
+function certificateInfoAt(file) {
+  try { return loadCertificateFile(file).info; } catch (_) { return null; }
+}
+
 /* ---------------- 对外 API ---------------- */
 const apiSurface = {
   settings() {
     const s = readSettings();
     const d = detectCli();
     const secret = s.secret || {};
+    const encrypted = canEncrypt();
+    const storedMaster = isEncryptedBlob(secret.master);
+    const storedApi = isEncryptedBlob(secret.apiKey);
+    const remember = !!s.rememberPassword && encrypted;
     return {
       serverUrl: s.serverUrl,
       email: s.email,
       clientId: s.clientId,
-      rememberPassword: !!s.rememberPassword,
+      rememberPassword: remember,
+      encryptionAvailable: encrypted,
       theme: s.theme || 'system',
-      hasPassword: !!(secret.master && secret.master.data),
-      hasApiKey: !!(secret.apiKey && secret.apiKey.data),
-      secretsEncrypted: [secret.master, secret.apiKey].every((b) => !b || !b.data || b.enc !== 'plain'),
-      secretMode: (secret.master && secret.master.enc) || 'none',
+      hasPassword: storedMaster || !!runtimePwd,
+      hasApiKey: storedApi || !!runtimeApiKey,
+      masterPersisted: storedMaster,
+      apiKeyPersisted: storedApi,
+      secretsEncrypted: encrypted && (!secret.master || isEncryptedBlob(secret.master)) && (!secret.apiKey || isEncryptedBlob(secret.apiKey)),
+      secretMode: storedMaster ? secret.master.enc : storedApi ? secret.apiKey.enc : 'none',
       cliPath: s.cliPath,
       resolvedCli: d.path,
       cliExists: !!d.path,
       caPath: s.caPath,
       caExists: !!s.caPath && exists(s.caPath),
+      caInfo: s.caPath && exists(s.caPath) ? certificateInfoAt(s.caPath) : null,
       dataDir: DATA_DIR,
       downloadPage: DOWNLOAD_PAGE,
-      configured: !!(s.serverUrl && s.email && (secret.master && secret.master.data || runtimePwd)),
+      credentialSessionOnly: lastCredentialFallback,
+      configured: !!(s.serverUrl && s.email && (runtimePwd || (remember && storedMaster))),
     };
   },
 
   saveSettings(patch) {
-    saveSettings(patch || {});
+    saveSettingsInternal(patch || {}, {});
     iconFail.clear();
     return apiSurface.settings();
   },
@@ -819,30 +1227,23 @@ const apiSurface = {
     return { path: d.path, candidates: d.candidates };
   },
 
-  // 让用户自己选 bw 可执行文件；选完跑一次 --version 确认能执行
-  chooseCli() {
-    return new Promise((resolve) => {
-      try {
-        const picked = window.utools.showOpenDialog({
-          title: '选择 Bitwarden CLI 可执行文件（bw.exe）',
-          properties: ['openFile'],
-          filters: [{ name: '可执行文件', extensions: ['exe'] }],
-        });
-        const p = Array.isArray(picked) ? picked[0] : '';
-        if (!p) return resolve({ ok: false, canceled: true });
-        if (!exists(p)) return resolve({ ok: false, message: '这个路径下没有可执行文件' });
-        execFile(p, ['--version'], { windowsHide: true, encoding: 'utf8', timeout: 15000 }, (err, so, se) => {
-          const ver = (so || '').trim();
-          if (err || !/^\d+\.\d+\.\d+/.test(ver)) {
-            return resolve({ ok: false, message: '这个文件跑不起来：' + ((se || so || (err && err.message) || '') + '').trim().slice(0, 160) });
-          }
-          saveSettings({ cliPath: p });
-          resolve({ ok: true, path: p, version: ver });
-        });
-      } catch (e) {
-        resolve({ ok: false, message: e.message || String(e) });
-      }
-    });
+  // 只能由 preload 打开原生文件对话框；验签 + --version 全通过后才写入 cliPath。
+  async chooseCli() {
+    try {
+      const picked = window.utools.showOpenDialog({
+        title: '选择 Bitwarden CLI 可执行文件（bw.exe）',
+        properties: ['openFile'],
+        filters: [{ name: 'Windows 可执行文件（bw.exe）', extensions: ['exe'] }],
+      });
+      const p = Array.isArray(picked) ? picked[0] : '';
+      if (!p) return { ok: false, canceled: true };
+      const verified = await verifyCliBinary(p);
+      if (!verified.ok) return verified;
+      saveSettingsInternal({ cliPath: verified.path, cliHash: verified.sha256 }, { allowCli: true });
+      return { ok: true, path: verified.path, version: verified.version, signer: verified.subject, sha256: verified.sha256 };
+    } catch (e) {
+      return { ok: false, message: e.message || String(e) };
+    }
   },
 
   openDownload() {
@@ -854,19 +1255,80 @@ const apiSurface = {
     }
   },
 
-  trustCa() {
+  // 第一步：原生选择框选本地证书，只解析并暂存待确认项，不写任何配置、不导入证书库。
+  chooseCa() {
     return new Promise((resolve) => {
-      const s = readSettings();
-      if (!s.caPath || !exists(s.caPath)) return resolve({ ok: false, message: '请先选择 CA 证书文件' });
-      execFile('certutil', ['-user', '-addstore', '-f', 'Root', s.caPath], { windowsHide: true }, (err, so, se) => {
-        if (err) return resolve({ ok: false, message: (se || so || err.message || '').trim() });
-        resolve({ ok: true, message: '已加入当前用户根证书' });
-      });
+      try {
+        const picked = window.utools.showOpenDialog({
+          title: '选择要核对的 CA 证书（.pem / .crt / .cer）',
+          properties: ['openFile'],
+          filters: [{ name: 'CA 证书', extensions: ['pem', 'crt', 'cer'] }],
+        });
+        const p = Array.isArray(picked) ? picked[0] : '';
+        if (!p) {
+          pendingCa = null;
+          return resolve({ ok: false, canceled: true });
+        }
+        if (!exists(p)) return resolve({ ok: false, message: '这个路径下没有证书文件' });
+        const rec = loadCertificateFile(p);
+        pendingCa = {
+          id: crypto.randomBytes(12).toString('hex'),
+          raw: Buffer.from(rec.raw),
+          x509: rec.x509,
+          info: rec.info,
+          selectedAt: Date.now(),
+        };
+        resolve(Object.assign({ ok: true, pending: true }, rec.info));
+      } catch (e) {
+        pendingCa = null;
+        resolve({ ok: false, message: e.message || String(e) });
+      }
     });
+  },
+
+  // 第二步：只接受刚刚在对话框里选中且尚未过期的待确认项，调用方不能传路径或覆盖字段。
+  async trustCa() {
+    const rec = pendingCa;
+    pendingCa = null;
+    if (!rec || !rec.raw || !rec.x509) return { ok: false, message: '请先通过「选择证书文件…」选定本地 CA 证书' };
+    if (Date.now() - rec.selectedAt > CA_PENDING_TTL_MS) return { ok: false, message: '证书待确认已超过 5 分钟，请重新选择证书文件' };
+    const tag = process.pid + '-' + crypto.randomBytes(6).toString('hex');
+    const tmpDer = path.join(DATA_DIR, '.ca-import-' + tag + '.cer');
+    const tmpPem = path.join(DATA_DIR, '.trusted-ca-' + tag + '.tmp');
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(tmpDer, rec.raw, { mode: 0o600 });
+      fs.writeFileSync(tmpPem, rec.x509.toString(), { encoding: 'utf8', mode: 0o600 });
+      // 使用绝对路径的系统 certutil，只导入 DER 临时副本到当前用户 Root；不接收任意脚本/参数。
+      await runFile(CERTUTIL, ['-user', '-addstore', '-f', 'Root', tmpDer], { timeout: 20000 });
+      fs.renameSync(tmpPem, MANAGED_CA_FILE);
+      try { fs.chmodSync(MANAGED_CA_FILE, 0o600); } catch (_) {}
+      saveSettingsInternal({ caPath: MANAGED_CA_FILE }, { allowCa: true });
+      iconMem.clear();
+      iconFail.clear();
+      return {
+        ok: true,
+        message: '已导入当前 Windows 用户（CurrentUser\\Root）的受信任根证书颁发机构。',
+        scope: 'CurrentUser\\Root',
+        cert: rec.info,
+      };
+    } catch (e) {
+      try { fs.rmSync(tmpPem, { force: true }); } catch (_) {}
+      return { ok: false, message: '证书导入失败：' + (e && e.message || String(e)) };
+    } finally {
+      try { fs.rmSync(tmpDer, { force: true }); } catch (_) {}
+    }
   },
 
   lockNow() {
     return lockNow();
+  },
+
+  // 主进程自动锁定（空闲 / 退后台 / 手动）时通知界面立即清空已渲染的条目。
+  onLock(callback) {
+    if (typeof callback !== 'function') return () => {};
+    lockListeners.add(callback);
+    return () => { lockListeners.delete(callback); };
   },
 
   async test(override) {
@@ -897,11 +1359,10 @@ const apiSurface = {
     const t0 = Date.now();
     const items = unwrap(await api('GET', '/list/object/items')) || [];
     const folders = unwrap(await api('GET', '/list/object/folders')) || [];
-    writeCache(items, folders);
     return { items, folders, ms: Date.now() - t0 };
   },
 
-  // 回收站只从服务端实时读取，不能混入或覆盖本地 active 缓存
+  // 回收站只从服务端实时读取，不能混入正常条目列表
   async listTrash() {
     const t0 = Date.now();
     const ret = unwrap(await api('GET', '/list/object/items?trash=true'));
@@ -916,22 +1377,24 @@ const apiSurface = {
     return { ok: true };
   },
 
-  cached() {
-    return readCache();
-  },
-
   async getItem(id) {
     return unwrap(await api('GET', '/object/item/' + encodeURIComponent(id)));
   },
 
   async saveItem(item) {
-    const body = Object.assign({}, item);
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.id !== 'string' || !item.id) {
+      throw new Error('条目数据格式异常');
+    }
+    const body = cleanJsonValue(item, 0);
+    if (!body) throw new Error('条目数据格式异常');
     const ret = unwrap(await api('PUT', '/object/item/' + encodeURIComponent(item.id), body));
     return { ok: true, item: ret };
   },
 
   async createItem(obj) {
-    const ret = unwrap(await api('POST', '/object/item', obj));
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('条目数据格式异常');
+    const body = cleanJsonValue(obj, 0);
+    const ret = unwrap(await api('POST', '/object/item', body));
     return { ok: true, item: ret, id: ret && ret.id };
   },
 
@@ -963,6 +1426,9 @@ const apiSurface = {
 
   dispose() {
     stopServe();
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (outTimer) { clearTimeout(outTimer); outTimer = null; }
+    clearRuntimeSecrets();
   },
 };
 

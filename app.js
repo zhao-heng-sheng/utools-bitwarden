@@ -51,23 +51,6 @@ function agoText(ts) {
   return Math.floor(d / 86400000) + ' 天前';
 }
 
-function paintFromCache() {
-  try {
-    const c = window.vault.cached && window.vault.cached();
-    if (!c || !c.items || !c.items.length) return false;
-    state.items = c.items.filter((i) => !i.deletedDate);
-    invalidateBase();
-    state.folders = c.folders || [];
-    applyFolderOrder();
-    renderFilters();
-    renderList();
-    status(`已从本地缓存载入 ${state.items.length} 条（${agoText(c.savedAt)}），正在刷新…`);
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 async function boot() {
   applyTheme();
   initSplitters();
@@ -83,7 +66,6 @@ async function boot() {
     openSettings(true);
     return;
   }
-  paintFromCache();
   await reload(true);
 }
 
@@ -752,6 +734,37 @@ function clearDetail() {
   $('#detail').innerHTML = '<div class="empty">选择左侧条目查看全部字段</div>';
 }
 
+// 主进程空闲 / 退后台自动锁定时，除了销毁 serve 和内存凭据，还必须清掉界面已渲染的条目。
+function clearVaultView() {
+  clearTimeout(searchTimer);
+  state.items = [];
+  state.trash = [];
+  state.trashView = false;
+  state.trashLoaded = false;
+  state.trashError = '';
+  state.restoringId = null;
+  state.folders = [];
+  state.typeFilter = 'all';
+  state.folderFilter = 'all';
+  state.kw = '';
+  state.selId = null;
+  state.work = null;
+  state.dirty = false;
+  state.isNew = false;
+  invalidateBase();
+  try { siteIcons.clear(); } catch (_) {}
+  document.querySelectorAll('.genpop').forEach((n) => n.remove());
+  document.querySelectorAll('input[type="password"], .genpop input').forEach((i) => { i.value = ''; });
+  const q = $('#q');
+  if (q) q.value = '';
+  const qClearBtn = $('#qClear');
+  if (qClearBtn) qClearBtn.hidden = true;
+  clearDetail();
+  renderFilters();
+  renderList();
+  status('密码库已锁定，界面内容已清空。重新打开或刷新后会按需解锁。', '');
+}
+
 /* 切换条目前把未保存的修改静默写回并同步，避免“改了没保存就切走” */
 function flushPending() {
   if (state.trashView) return;
@@ -1194,7 +1207,19 @@ function renderDetail() {
         renderDetail();
       };
       const go = iconButton('external', '在浏览器打开');
-      go.onclick = () => window.utools.shellOpenExternal(inp.value);
+      go.onclick = () => {
+        const raw = String(inp.value || '').trim();
+        try {
+          // 反斜杠会被 WHATWG URL 解析器折叠成路径分隔符，容易掩盖真实主机；这里直接拒绝。
+          if (/[\\\u0000-\u001f\u007f]/.test(raw)) throw new Error('characters');
+          const url = new URL(raw);
+          if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('protocol');
+          if (url.username || url.password) throw new Error('credentials');
+          window.utools.shellOpenExternal(url.href);
+        } catch (_) {
+          status('只允许在浏览器打开不含用户名、密码的 http:// 或 https:// 网址', 'err');
+        }
+      };
       const cp = iconButton('copy', '复制网址');
       cp.onclick = () => copy(inp.value, '网址');
       row.appendChild(inp);
@@ -1722,8 +1747,8 @@ window.addEventListener('resize', syncDetailScrollbar);
 try {
   if (window.utools && window.utools.onPluginEnter) {
     // uTools 进入插件时会把「唤起用的关键字」当 payload 传进来（点卡片打开就是插件名），
-    // 那不是用户想搜的词，直接忽略，避免搜索框莫名出现「bitwarden密码库」
-    const SELF_WORDS = ['bitwarden密码库', '密码库', 'bwv', 'mima', 'bitwarden', 'vault'];
+    // 那不是用户想搜的词，直接忽略，避免搜索框莫名出现插件名或唤起词
+    const SELF_WORDS = ['bitwarden密码库', 'bitwarden 密码库助手（第三方）', '密码库助手', '密码库', 'bwv', 'mima', 'bitwarden', 'vault'];
     window.utools.onPluginEnter(({ code, type, payload }) => {
       // 「添加密码」命令：直接给一张空表单，省一次点击（焦点交给表单第一个输入框，不要再抢回搜索框）
       if (code === 'add') {
@@ -1749,6 +1774,10 @@ try {
       }
     });
   }
+} catch (_) {}
+
+try {
+  if (window.vault && window.vault.onLock) window.vault.onLock(clearVaultView);
 } catch (_) {}
 
 boot();

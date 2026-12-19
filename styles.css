@@ -485,3 +485,20 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .trashloadmsg { color: var(--text-2); font-size: 12.5px; overflow-wrap: anywhere; }
 .btn:disabled, .btn:disabled:hover { opacity: .55; cursor: not-allowed; }
 .btn.primary:disabled:hover { background: var(--accent); border-color: var(--accent); }
+
+/* 设置：CA 证书指纹与待确认态 */
+.ca-detail {
+  font-size: 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 9px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ca-detail.pending { border-color: var(--accent); background: var(--accent-soft); }
+.ca-kv { display: flex; gap: 6px; min-width: 0; line-height: 1.45; }
+.ca-k { color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
+.ca-val { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }

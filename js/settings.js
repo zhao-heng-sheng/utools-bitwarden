@@ -2,8 +2,11 @@
 /* ---------- 设置 / 首次运行向导 ---------- */
 function openSettings(firstRun) {
   const s = window.vault.settings();
+  const initialTheme = s.theme || 'system';
   const mask = el('div', 'mask');
   const dlg = el('div', 'dialog cfg');
+  dlg.setAttribute('role', 'dialog');
+  dlg.setAttribute('aria-modal', 'true');
   dlg.appendChild(el('h4', null, firstRun ? '连接你的密码库' : '设置'));
 
   const field = (label, node, tip) => {
@@ -19,20 +22,29 @@ function openSettings(firstRun) {
     i.type = type || 'text';
     i.placeholder = ph || '';
     i.value = val == null ? '' : val;
+    i.autocomplete = type === 'password' ? 'current-password' : 'off';
     return i;
   };
+  const fmtTime = (v) => {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? String(v || '未知') : d.toLocaleString('zh-CN', { hour12: false });
+  };
 
-  const cliCard = el('div', 'cfgstep' + (s.cliExists ? ' done' : ''));
-  cliCard.appendChild(el('div', 'cfgstep-t', s.cliExists ? '① Bitwarden CLI 已就绪' : '① 指定 Bitwarden CLI'));
+  // ① CLI：只允许原生文件选择框选本地 bw.exe；由 preload 验签并执行 --version
+  let cliOk = !!s.cliExists;
+  const cliCard = el('div', 'cfgstep' + (cliOk ? ' done' : ''));
+  const cliTitle = el('div', 'cfgstep-t');
+  cliTitle.textContent = cliOk ? '① Bitwarden CLI 已就绪' : '① 指定本地 Bitwarden CLI';
+  cliCard.appendChild(cliTitle);
   const cliNote = el(
     'div',
     'cfgtip',
-    s.cliExists
-      ? '当前使用：' + s.resolvedCli
-      : '本插件不下载、不执行任何程序。请先从 Bitwarden 官方发布页下载 CLI，解压后用下面按钮选中 bw.exe。'
+    cliOk
+      ? '当前使用：' + s.resolvedCli + '。路径只能通过下方按钮选择，不提供手动输入或自动探测。'
+      : '请先从 Bitwarden 官方发布页下载 CLI，解压后用下方按钮选中 bw.exe。插件会验证数字签名并运行 --version 确认可执行；不下载、不执行其他程序。'
   );
   const cliBtns = el('div', 'cfgfle');
-  const pickBtn = el('button', 'btn primary', '选择 bw.exe');
+  const pickBtn = el('button', 'btn primary', cliOk ? '重新选择 bw.exe' : '选择 bw.exe');
   const dlBtn = el('button', 'btn', '打开官方下载页');
   cliBtns.appendChild(pickBtn);
   cliBtns.appendChild(dlBtn);
@@ -41,18 +53,22 @@ function openSettings(firstRun) {
   dlg.appendChild(cliCard);
 
   dlBtn.onclick = () => window.vault.openDownload();
-
   pickBtn.onclick = async () => {
-    const r = await window.vault.chooseCli();
-    if (!r || r.canceled) return;
-    if (r.ok) {
-      cliCard.classList.add('done');
-      cliI.value = r.path;
-      cliNote.textContent = '已选用 bw ' + r.version + '：' + r.path;
-      const tip = cliField.querySelector('.cfgtip');
-      if (tip) tip.textContent = '已找到：' + r.path;
-    } else {
-      cliNote.textContent = '没选中可用的 bw.exe：' + (r.message || '');
+    pickBtn.disabled = true;
+    try {
+      const r = await window.vault.chooseCli();
+      if (!r || r.canceled) return;
+      if (r.ok) {
+        cliOk = true;
+        cliCard.classList.add('done');
+        cliTitle.textContent = '① Bitwarden CLI 已就绪';
+        cliNote.textContent = '已选用 bw ' + r.version + '（签名发布者：' + (r.signer || '已验证') + '）：' + r.path;
+        pickBtn.textContent = '重新选择 bw.exe';
+      } else {
+        cliNote.textContent = '没选中可用的 bw.exe：' + (r.message || '验证失败');
+      }
+    } finally {
+      pickBtn.disabled = false;
     }
   };
 
@@ -60,62 +76,194 @@ function openSettings(firstRun) {
   const emailI = field('邮箱', inp('you@example.com', s.email), '登录这个密码库用的邮箱');
   const pwdI = field(
     '主密码',
-    inp(s.hasPassword ? '已保存，留空表示不修改' : '只在本机使用', '', 'password'),
-    '主密码不会上传，只用于调用 bw unlock'
+    inp(s.masterPersisted ? '已加密保存，留空表示不修改' : '仅用于本次会话，不写入磁盘', '', 'password'),
+    s.masterPersisted
+      ? '本机已通过系统安全存储保存主密码；留空表示继续使用。'
+      : '主密码不会上传，只用于调用 bw unlock；未勾选安全保存时仅在本次进程内保留。'
   );
 
+  // ② 本机凭据：只有系统安全存储可用且用户明确勾选时才落盘，不存在明文回退
+  const encAvailable = !!s.encryptionAvailable;
   const rememberI = el('input');
   rememberI.type = 'checkbox';
-  rememberI.checked = !!s.rememberPassword;
+  rememberI.checked = encAvailable && !!s.rememberPassword;
+  rememberI.disabled = !encAvailable;
   const remRow = el('div', 'cfgrow inline');
   remRow.appendChild(rememberI);
-  remRow.appendChild(el('span', null, '在本机记住主密码与 API Key（用系统钥匙串 / DPAPI 加密后写入 ~/.utools-vault/settings.json，不保存明文）'));
+  remRow.appendChild(
+    el(
+      'span',
+      null,
+      encAvailable
+        ? '在本机记住主密码与 API Key（仅通过系统安全存储 safeStorage / DPAPI 加密后写入 settings.json；不勾选则只保留在本次会话内存中）'
+        : '当前系统安全存储不可用：主密码与 API Key 只保留在本次会话进程内，不写入磁盘；关闭或退出后需要重新输入。'
+    )
+  );
   dlg.appendChild(remRow);
+  if (!encAvailable) {
+    const warn = el('div', 'cfgtip', '加密落盘不可用，已禁用“记住凭据”。这是保护行为，不会以明文保存。');
+    warn.style.color = 'var(--danger)';
+    dlg.appendChild(warn);
+  } else {
+    const state = el(
+      'div',
+      'cfgtip',
+      '当前状态：' + (s.masterPersisted ? '主密码已加密保存' : '主密码未落盘') + '；' + (s.apiKeyPersisted ? 'API Key 已加密保存' : 'API Key 未落盘') + '。'
+    );
+    dlg.appendChild(state);
+  }
 
+  // ③ CA：只读展示已有配置；新证书先选文件并展示指纹，确认后才导入“当前用户”根证书库
+  const caCard = el('div', 'cfgstep');
+  caCard.appendChild(el('div', 'cfgstep-t', '③ CA 证书（可选）'));
+  const caStatus = el('div', 'cfgtip');
+  const caDetail = el('div', 'ca-detail');
+  const caBtns = el('div', 'cfgfle');
+  const chooseCaBtn = el('button', 'btn', '选择证书文件…');
+  const trustCaBtn = el('button', 'btn primary', '确认导入当前用户根证书');
+  trustCaBtn.disabled = true;
+  caBtns.appendChild(chooseCaBtn);
+  caBtns.appendChild(trustCaBtn);
+  caCard.appendChild(caStatus);
+  caCard.appendChild(caDetail);
+  caCard.appendChild(caBtns);
+  caCard.appendChild(
+    el(
+      'div',
+      'cfgtip',
+      '先选择本地 .pem / .crt / .cer（最大 128 KB），核对下方 SHA-256 指纹后才可确认。确认会把该 CA 导入当前 Windows 用户的“受信任的根证书颁发机构”，影响该用户对本机所有使用此根的站点/应用的信任；可随时选择新文件替换。未确认的选择不会生效。'
+    )
+  );
+  dlg.appendChild(caCard);
+
+  let caBusy = false;
+  let pendingCa = null;
+  let currentCaInfo = s.caInfo;
+  let currentCaExists = !!s.caExists;
+  let currentCaPath = s.caPath;
+  const renderCa = () => {
+    caDetail.textContent = '';
+    if (pendingCa) {
+      const lines = [
+        ['待确认文件', pendingCa.sourceName],
+        ['Subject', pendingCa.subject],
+        ['Issuer', pendingCa.issuer],
+        ['有效期', fmtTime(pendingCa.validFrom) + ' 至 ' + fmtTime(pendingCa.validTo)],
+        ['SHA-256 指纹', pendingCa.fingerprintSha256],
+        ['Serial', pendingCa.serialNumber || '—'],
+      ];
+      lines.forEach(([k, v]) => {
+        const row = el('div', 'ca-kv');
+        const key = el('span', 'ca-k', k + '：');
+        const val = el('span', 'ca-val', v);
+        row.appendChild(key);
+        row.appendChild(val);
+        caDetail.appendChild(row);
+      });
+      caDetail.classList.add('pending');
+    } else if (currentCaExists && currentCaInfo) {
+      caDetail.classList.remove('pending');
+      [
+        ['当前配置', currentCaInfo.sourceName || 'CA 证书'],
+        ['Subject', currentCaInfo.subject],
+        ['有效期', fmtTime(currentCaInfo.validFrom) + ' 至 ' + fmtTime(currentCaInfo.validTo)],
+        ['SHA-256 指纹', currentCaInfo.fingerprintSha256],
+      ].forEach(([k, v]) => {
+        const row = el('div', 'ca-kv');
+        row.appendChild(el('span', 'ca-k', k + '：'));
+        row.appendChild(el('span', 'ca-val', v));
+        caDetail.appendChild(row);
+      });
+    } else {
+      caDetail.classList.remove('pending');
+      if (currentCaExists) caDetail.appendChild(el('div', 'cfgtip', '当前配置的 CA 文件无法解析，请重新选择证书。'));
+      else caDetail.appendChild(el('div', 'cfgtip', '未配置 CA。使用自建 HTTPS 服务且需要自定义根证书时再选择。'));
+    }
+  };
+  caStatus.textContent = currentCaExists && currentCaInfo
+    ? '当前已配置 CA：' + (currentCaInfo.sourceName || currentCaPath)
+    : currentCaExists
+      ? '当前 CA 路径存在，但无法读取 / 解析为 CA 证书'
+      : '未配置 CA（使用系统信任的证书时无需设置）';
+  renderCa();
+  trustCaBtn.disabled = !pendingCa || caBusy;
+  chooseCaBtn.disabled = caBusy;
+
+  chooseCaBtn.onclick = async () => {
+    if (caBusy) return;
+    caBusy = true;
+    chooseCaBtn.disabled = true;
+    trustCaBtn.disabled = true;
+    try {
+      const r = await window.vault.chooseCa();
+      if (!r || r.canceled) {
+        pendingCa = null;
+        caStatus.textContent = currentCaExists && currentCaInfo
+          ? '当前已配置 CA：' + (currentCaInfo.sourceName || currentCaPath)
+          : '未配置 CA（使用系统信任的证书时无需设置）';
+        renderCa();
+        return;
+      }
+      if (!r.ok) {
+        pendingCa = null;
+        caStatus.textContent = '选择证书失败：' + (r.message || '无法解析证书');
+        renderCa();
+        return;
+      }
+      pendingCa = r;
+      caStatus.textContent = '已选择证书文件，尚未导入。请仔细核对指纹与有效期，再点击「确认导入当前用户根证书」。';
+      renderCa();
+    } finally {
+      caBusy = false;
+      chooseCaBtn.disabled = false;
+      trustCaBtn.disabled = !pendingCa;
+    }
+  };
+
+  trustCaBtn.onclick = async () => {
+    if (caBusy || !pendingCa) return;
+    caBusy = true;
+    chooseCaBtn.disabled = true;
+    trustCaBtn.disabled = true;
+    const oldText = trustCaBtn.textContent;
+    trustCaBtn.textContent = '导入中…';
+    caStatus.textContent = '正在导入当前 Windows 用户的根证书存储，请稍候…';
+    try {
+      const r = await window.vault.trustCa();
+      pendingCa = null;
+      trustCaBtn.textContent = oldText;
+      if (r && r.ok) {
+        currentCaExists = true;
+        currentCaInfo = r.cert || currentCaInfo;
+        caStatus.textContent = (r.message || '已导入当前用户根证书') + '。下次连接将使用这份 CA。';
+        renderCa();
+      } else {
+        caStatus.textContent = '导入失败：' + ((r && r.message) || '未知错误');
+        renderCa();
+      }
+    } catch (e) {
+      pendingCa = null;
+      trustCaBtn.textContent = oldText;
+      caStatus.textContent = '导入失败：' + (e.message || String(e));
+      renderCa();
+    } finally {
+      caBusy = false;
+      chooseCaBtn.disabled = false;
+      trustCaBtn.disabled = !pendingCa;
+    }
+  };
+
+  // ④ 外观
   const themeSel = el('select', 'grow');
   [['system', '跟随系统'], ['light', '浅色（亮）'], ['dark', '深色（暗）']].forEach(([v, t]) => {
     const o = document.createElement('option');
     o.value = v;
     o.textContent = t;
-    if ((s.theme || 'system') === v) o.selected = true;
+    if (initialTheme === v) o.selected = true;
     themeSel.appendChild(o);
   });
   themeSel.onchange = () => applyTheme(themeSel.value);
   field('主题', themeSel, '默认跟随系统外观，也可以强制浅色或深色');
-
-  const cliWrap = el('div', 'cfgfle');
-  const cliI = inp('留空自动探测', s.cliPath);
-  const probe = el('button', 'btn', '自动探测');
-  cliWrap.appendChild(cliI);
-  cliWrap.appendChild(probe);
-  const cliField = field('bw.exe 路径', cliWrap, s.cliExists ? '已找到：' + s.resolvedCli : '未找到 Bitwarden CLI，请先安装，或在这里填完整路径');
-
-
-  probe.onclick = () => {
-    const d = window.vault.detectCli();
-    if (d.path) cliI.value = d.path;
-    cliField.querySelector('.cfgtip').textContent = d.path ? '已找到：' + d.path : '常见位置都没有 bw.exe';
-  };
-
-  const caI = field('CA 证书（可选）', inp('自建服务 + 自签证书时填写', s.caPath), '填 .pem / .crt 全路径，作为 NODE_EXTRA_CA_CERTS 使用');
-
-  const caBtn = el('button', 'btn', '信任此证书');
-  caI.parentNode.appendChild(caBtn);
-  caBtn.onclick = async () => {
-    caBtn.disabled = true;
-    caBtn.textContent = '导入中…';
-    const r = await window.vault.trustCa();
-    caBtn.disabled = false;
-    caBtn.textContent = '信任此证书';
-    const tip = caI.parentNode.querySelector('.cfgtip');
-    if (tip) tip.textContent = r.ok ? '已导入当前用户根证书，Go 版 bw 可直接连自建服务' : '导入失败：' + r.message;
-  };
-
-  if (!s.secretsEncrypted) {
-    const warn = el('div', 'cfgtip', '注意：当前系统加密不可用，凭据只能以明文存在本机 settings.json 里，请勿在不信任的电脑上勾选。');
-    warn.style.color = 'var(--danger)';
-    dlg.appendChild(warn);
-  }
 
   const msg = el('div', 'cfgmsg');
   dlg.appendChild(msg);
@@ -129,51 +277,59 @@ function openSettings(firstRun) {
   mask.appendChild(dlg);
   document.body.appendChild(mask);
 
-  const close = () => mask.remove();
+  let saved = false;
+  const close = () => {
+    if (!saved) applyTheme(initialTheme);
+    mask.remove();
+  };
   cancel.onclick = close;
   mask.onclick = (e) => { if (e.target === mask && !firstRun) close(); };
   mask.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     e.stopPropagation();
-    if (!firstRun) close();
+    if (e.key === 'Escape' && !firstRun) close();
+    else if (e.key === 'Escape' && firstRun) close();
   });
 
+  const showMsg = (cls, text) => {
+    msg.className = 'cfgmsg' + (cls ? ' ' + cls : '');
+    msg.textContent = text;
+  };
+
   ok.onclick = async () => {
-    const patch = {
-      serverUrl: urlI.value.trim().replace(/\/+$/, ''),
-      email: emailI.value.trim(),
-      rememberPassword: !!rememberI.checked,
-      theme: themeSel.value || 'system',
-      cliPath: cliI.value.trim(),
-      caPath: caI.value.trim(),
-    };
-    if (pwdI.value) {
-      patch.masterPassword = pwdI.value;
+    if (ok.disabled) return;
+    const serverUrl = urlI.value.trim().replace(/\/+$/, '');
+    const email = emailI.value.trim();
+    const theme = themeSel.value || 'system';
+    const remember = encAvailable && !!rememberI.checked;
+    const pwd = pwdI.value;
+    if (!serverUrl || !email) return showMsg('err', '服务端地址和邮箱都要填。');
+    if (!/^https?:\/\//i.test(serverUrl)) return showMsg('err', '服务端地址需要以 http:// 或 https:// 开头。');
+    if (!cliOk) return showMsg('err', '请先通过「选择 bw.exe」选定可用的 Bitwarden CLI。');
+    if (!pwd && !(remember && s.masterPersisted)) {
+      return showMsg('err', '请输入主密码（临时会话不会自动保存；只有已加密保存并勾选记住时才能留空）。');
     }
-    if (!patch.serverUrl || !patch.email) {
-      msg.className = 'cfgmsg err';
-      msg.textContent = '服务端地址和邮箱都要填。';
-      return;
-    }
-    if (!s.hasPassword && !pwdI.value) {
-      msg.className = 'cfgmsg err';
-      msg.textContent = '请填写主密码。';
-      return;
-    }
+    const patch = { serverUrl, email, rememberPassword: remember, theme };
+    if (pwd) patch.masterPassword = pwd;
     ok.disabled = true;
-    msg.className = 'cfgmsg';
-    msg.textContent = '正在测试连接…';
-    window.vault.saveSettings(patch);
-    const r = await window.vault.test();
-    ok.disabled = false;
-    if (r.ok) {
-      msg.className = 'cfgmsg ok';
-      msg.textContent = `连接成功（${r.ms} ms）` + (r.status && r.status.userEmail ? '，账号 ' + r.status.userEmail : '');
-      setTimeout(async () => { close(); await reload(true); focusSearch(); }, 600);
-    } else {
-      msg.className = 'cfgmsg err';
-      msg.textContent = '连接失败：' + (r.message || '未知错误');
+    showMsg('', '正在保存设置并测试连接…');
+    try {
+      window.vault.saveSettings(patch);
+      saved = true;
+      const r = await window.vault.test();
+      if (r.ok) {
+        showMsg('ok', '连接成功（' + r.ms + ' ms）' + (r.status && r.status.userEmail ? '，账号 ' + r.status.userEmail : ''));
+        setTimeout(async () => { close(); await reload(true); focusSearch(); }, 600);
+      } else {
+        saved = false;
+        ok.disabled = false;
+        showMsg('err', '连接失败：' + (r.message || '未知错误'));
+      }
+    } catch (e) {
+      saved = false;
+      ok.disabled = false;
+      showMsg('err', '保存或测试失败：' + (e.message || String(e)));
     }
   };
-  setTimeout(() => urlI.focus(), 0);
+  setTimeout(() => (firstRun && !cliOk ? pickBtn : urlI).focus(), 0);
 }
