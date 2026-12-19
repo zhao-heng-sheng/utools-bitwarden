@@ -83,6 +83,25 @@ function openSettings(firstRun) {
     if (typeof window.vault.autoConfigureStatus !== 'function') return null;
     try { return window.vault.autoConfigureStatus(); } catch (_) { return null; }
   };
+  const restoreCliFromSettings = () => {
+    const fresh = window.vault.settings();
+    cliOk = !!fresh.cliExists;
+    pickBtn.disabled = false;
+    retryBtn.disabled = false;
+    if (cliOk) {
+      pickBtn.textContent = '重新选择 bw.exe';
+      retryBtn.hidden = true;
+      setCliMode(
+        'done',
+        '① 本机 Bitwarden CLI 已通过校验',
+        '已保留当前绑定：' + (fresh.resolvedCli || '当前 CLI') + '。更换安装位置时可再次手动选择。'
+      );
+    } else {
+      pickBtn.textContent = '选择 bw.exe';
+      retryBtn.hidden = false;
+      setCliMode('', '① 尚未识别到 Bitwarden CLI', '未识别到可用的 bw.exe。可从发布页安装后点「重新自动识别」，或在下方手动选择。');
+    }
+  };
 
   dlBtn.onclick = () => window.vault.openDownload();
   pickBtn.onclick = async () => {
@@ -126,13 +145,15 @@ function openSettings(firstRun) {
     } finally {
       cliBusy = false;
       pickBtn.disabled = false;
-      if (!cliOk && r && r.canceled) {
-        if (statusReader()) syncAutoConfig();
-        else {
-          setCliMode('', '① 尚未识别到 Bitwarden CLI', '未识别到可用的 bw.exe。可从发布页安装后点「重新自动识别」，或在下方手动选择。');
-          retryBtn.hidden = false;
-          retryBtn.disabled = false;
-        }
+      if (r && r.canceled) {
+        // 取消文件选择不等于校验进行中：恢复取消前的绑定，不能把旧快照当作“已选文件”。
+        cliManualNotice = '';
+        const a = statusReader();
+        if (a && a.phase !== 'idle') {
+          applyAutoSnapshot(a);
+          if (a.running) startAutoWatch();
+          else stopAutoWatch();
+        } else restoreCliFromSettings();
       } else if (!cliOk) {
         retryBtn.hidden = false;
         retryBtn.disabled = false;
