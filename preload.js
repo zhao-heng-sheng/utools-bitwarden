@@ -4,7 +4,7 @@
 // 走它自己的 HTTP 接口读写全量字段（比反复起 CLI 快两个数量级）。
 //
 // 安全边界（按 uTools 插件自查规范）：
-//   * 不下载、不执行任何外部二进制；bw.exe 由用户自行从官方渠道安装并选定位置；
+//   * 不下载任何外部二进制；bw.exe 由用户自行安装，启动时只对候选逐一验签后才绑定和执行；
 //   * 主密码 / API Key 不落明文：优先 Electron safeStorage（系统钥匙串），
 //     退化为 Windows DPAPI（当前用户）；文件保持 0600；
 //   * 解锁会话只放内存，不写盘；
@@ -50,6 +50,7 @@ let outTimer = null;
 let encryptProbe = null;
 let lastCredentialFallback = false;
 let pendingCa = null; // { id, raw, x509, info, selectedAt }
+let autoConfigPromise = null;
 const lockListeners = new Set();
 
 /* ---------------- 系统加密（只允许 safeStorage / Windows DPAPI） ---------------- */
@@ -68,11 +69,22 @@ const PS_PROTECT =
 const PS_UNPROTECT =
   "$h=[Console]::In.ReadToEnd(); $s=ConvertTo-SecureString -String $h; $b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)";
 
+// Node 可能继承 PowerShell 7 的模块路径；Windows PowerShell 5.1 带着它会加载错版本模块。
+// 所有系统 PowerShell 子进程都清除该变量，让它使用自身的系统模块目录。
+function powershellEnv(extra) {
+  const env = Object.assign({}, process.env, extra || {});
+  for (const key of Object.keys(env)) {
+    if (/^(PSModulePath|PSHOME)$/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
 function dpapi(text, protect) {
   if (process.platform !== 'win32') return '';
   try {
     const out = execFileSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', protect ? PS_PROTECT : PS_UNPROTECT], {
       input: text,
+      env: powershellEnv(),
       encoding: 'utf8',
       windowsHide: true,
       timeout: 20000,
@@ -681,11 +693,40 @@ function exists(p) {
   try { return !!p && fs.statSync(p).isFile(); } catch (_) { return false; }
 }
 
+function pushLocalPath(list, seen, value, requireBwName) {
+  const raw = typeof value === 'string' ? value.trim().replace(/^"+|"+$/g, '') : '';
+  if (!raw || !path.isAbsolute(raw)) return;
+  if (!/\.exe$/i.test(raw)) return;
+  if (requireBwName && path.basename(raw).toLowerCase() !== 'bw.exe') return;
+  const key = raw.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  list.push(raw);
+}
+
+// 本机自动探测只产生“候选路径”；在执行前仍逐一验 Authenticode、发行者、版本并绑定 SHA-256。
+function localCliCandidates(s) {
+  const out = [];
+  const seen = new Set();
+  pushLocalPath(out, seen, s && s.cliPath, false);
+  const env = process.env || {};
+  const local = path.join(HOME, 'AppData', 'Local');
+  [
+    path.join(HOME, '.utools-vault', 'bin', 'bw.exe'),
+    path.join(local, 'Bitwarden CLI', 'bw.exe'),
+    path.join(local, 'Programs', 'Bitwarden CLI', 'bw.exe'),
+    path.join(env.ProgramFiles || 'C:\\Program Files', 'Bitwarden CLI', 'bw.exe'),
+    path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Bitwarden CLI', 'bw.exe'),
+  ].forEach((p) => pushLocalPath(out, seen, p, true));
+  const pathValue = env.PATH || env.Path || '';
+  String(pathValue).split(path.delimiter).forEach((dir) => {
+    pushLocalPath(out, seen, path.isAbsolute(dir || '') ? path.join(dir, 'bw.exe') : '', true);
+  });
+  return out;
+}
+
 function detectCli() {
   const s = readSettings();
-  const cands = [];
-  // 真正可执行的 CLI 只来自用户通过原生对话框选定并验签的 .exe；
-  // 下面的常见位置仅用于界面提示，环境变量/where/PATH 不能注入可执行文件。
   let selected = '';
   if (/\.exe$/i.test(s.cliPath || '') && /^[a-f0-9]{64}$/i.test(s.cliHash || '') && exists(s.cliPath)) {
     try {
@@ -693,16 +734,52 @@ function detectCli() {
       if (/\.exe$/i.test(real) && fileSha256Sync(real) === s.cliHash.toLowerCase()) selected = real;
     } catch (_) {}
   }
-  const env = process.env;
-  [
-    path.join(env.LOCALAPPDATA || '', 'Bitwarden CLI', 'bw.exe'),
-    path.join(env.LOCALAPPDATA || '', 'Programs', 'Bitwarden CLI', 'bw.exe'),
-    path.join(env.ProgramFiles || '', 'Bitwarden CLI', 'bw.exe'),
-    path.join(HOME, 'AppData', 'Local', 'Bitwarden CLI', 'bw.exe'),
-    path.join(HOME, '.utools-vault', 'bin', 'bw.exe'),
-  ].forEach((p) => cands.push(p));
-  const hints = cands.filter((p) => /\.exe$/i.test(p) && exists(p));
+  const hints = [];
+  const seen = new Set();
+  for (const p of localCliCandidates(s)) {
+    try {
+      if (!exists(p)) continue;
+      const real = fs.realpathSync(p);
+      const key = real.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hints.push(real);
+    } catch (_) {}
+  }
   return { path: selected, candidates: hints };
+}
+
+async function autoDetectCli() {
+  const cur = detectCli();
+  if (cur.path) return { ok: true, detected: false, already: true, path: cur.path };
+  const s = readSettings();
+  let firstFailure = '';
+  const tried = new Set();
+  for (const candidate of localCliCandidates(s)) {
+    let real = '';
+    try {
+      if (!exists(candidate)) continue;
+      real = fs.realpathSync(candidate);
+    } catch (_) { continue; }
+    const key = real.toLowerCase();
+    if (tried.has(key)) continue;
+    tried.add(key);
+    const verified = await verifyCliBinary(real);
+    if (!verified.ok) {
+      if (!firstFailure) firstFailure = verified.message || '';
+      continue;
+    }
+    saveSettingsInternal({ cliPath: verified.path, cliHash: verified.sha256 }, { allowCli: true });
+    return {
+      ok: true,
+      detected: true,
+      path: verified.path,
+      version: verified.version,
+      signer: verified.subject,
+      sha256: verified.sha256,
+    };
+  }
+  return { ok: false, detected: false, path: '', message: firstFailure || '未检测到本机可用的 bw.exe' };
 }
 
 function cliPath() {
@@ -774,7 +851,7 @@ async function verifyCliBinary(input) {
       '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
     ].join('; ');
     const sigOut = await runFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      env: Object.assign({}, process.env, { BW_VERIFY_BIN: real }),
+      env: powershellEnv({ BW_VERIFY_BIN: real }),
       timeout: 20000,
     });
     const sig = JSON.parse(String(sigOut.stdout || '').trim());
@@ -956,7 +1033,7 @@ function inspectOwnedProcess(pid, port) {
       '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
     ].join('; ');
     execFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      env: Object.assign({}, process.env, { BW_CHECK_PID: String(pid), BW_CHECK_PORT: String(port) }),
+      env: powershellEnv({ BW_CHECK_PID: String(pid), BW_CHECK_PORT: String(port) }),
       encoding: 'utf8',
       windowsHide: true,
       timeout: 15000,
@@ -1151,6 +1228,11 @@ function loadCertificateFile(file) {
   const buf = fs.readFileSync(file);
   const x509 = new crypto.X509Certificate(buf);
   if (x509.ca === false) throw new Error('所选文件不是 CA 证书（Basic Constraints 未标记 CA）');
+  const from = Date.parse(x509.validFrom);
+  const to = Date.parse(x509.validTo);
+  const now = Date.now();
+  if (Number.isFinite(from) && from > now) throw new Error('所选 CA 证书尚未生效');
+  if (Number.isFinite(to) && to < now) throw new Error('所选 CA 证书已过期');
   const raw = Buffer.from(x509.raw);
   const fp = crypto.createHash('sha256').update(raw).digest('hex').toUpperCase();
   const fingerprintSha256 = fp.match(/.{2}/g).join(':');
@@ -1168,6 +1250,81 @@ function loadCertificateFile(file) {
 
 function certificateInfoAt(file) {
   try { return loadCertificateFile(file).info; } catch (_) { return null; }
+}
+
+// 自动识别本机已有 CA：只读取插件自有目录、当前绑定或 NODE_EXTRA_CA_CERTS 指向的单个 CA 文件。
+// 自动识别只复制到插件托管的 trusted-ca.pem 并写入插件配置，不改 Windows 根证书库；
+// 手动「确认导入当前用户根证书」仍保留为显式操作。
+function autoDetectCa() {
+  const s = readSettings();
+  if (s.caPath === MANAGED_CA_FILE && exists(MANAGED_CA_FILE)) {
+    const info = certificateInfoAt(MANAGED_CA_FILE);
+    if (info) return { ok: true, detected: false, already: true, path: MANAGED_CA_FILE, info };
+  }
+  const candidates = [];
+  const seen = new Set();
+  const add = (p) => {
+    const raw = typeof p === 'string' ? p.trim().replace(/^"+|"+$/g, '') : '';
+    if (!raw || !path.isAbsolute(raw)) return;
+    const key = path.resolve(raw).toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(raw);
+  };
+  add(MANAGED_CA_FILE);
+  add(process.env && process.env.NODE_EXTRA_CA_CERTS);
+  const dir = path.join(DATA_DIR, 'ca');
+  try {
+    fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && /\.(pem|crt|cer)$/i.test(d.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 32)
+      .forEach((d) => add(path.join(dir, d.name)));
+  } catch (_) {}
+  let lastError = '';
+  for (const candidate of candidates) {
+    let rec = null;
+    try { rec = loadCertificateFile(candidate); } catch (e) {
+      lastError = (e && e.message) || String(e);
+      continue;
+    }
+    const tmp = path.join(DATA_DIR, '.trusted-ca-auto-' + process.pid + '-' + crypto.randomBytes(6).toString('hex') + '.tmp');
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (path.resolve(candidate).toLowerCase() !== path.resolve(MANAGED_CA_FILE).toLowerCase()) {
+        fs.writeFileSync(tmp, rec.x509.toString(), { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmp, MANAGED_CA_FILE);
+        try { fs.chmodSync(MANAGED_CA_FILE, 0o600); } catch (_) {}
+      }
+      saveSettingsInternal({ caPath: MANAGED_CA_FILE }, { allowCa: true });
+      iconMem.clear();
+      iconFail.clear();
+      return { ok: true, detected: true, path: MANAGED_CA_FILE, source: candidate, info: rec.info };
+    } catch (e) {
+      lastError = (e && e.message) || String(e);
+      try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+    }
+  }
+  return { ok: false, detected: false, path: '', message: lastError || '未检测到本机可用的 CA 证书' };
+}
+
+async function autoConfigureInternal() {
+  const ca = autoDetectCa();
+  let cli;
+  try { cli = await autoDetectCli(); } catch (e) {
+    cli = { ok: false, detected: false, path: '', message: (e && e.message) || String(e) };
+  }
+  return { ok: !!(ca.ok || cli.ok), ca, cli };
+}
+
+function autoConfigure(force) {
+  if (!force && autoConfigPromise) return autoConfigPromise;
+  autoConfigPromise = autoConfigureInternal().catch((e) => ({
+    ok: false,
+    ca: { ok: false, detected: false, path: '', message: (e && e.message) || String(e) },
+    cli: { ok: false, detected: false, path: '', message: (e && e.message) || String(e) },
+  }));
+  return autoConfigPromise;
 }
 
 /* ---------------- 对外 API ---------------- */
@@ -1210,6 +1367,11 @@ const apiSurface = {
     saveSettingsInternal(patch || {}, {});
     iconFail.clear();
     return apiSurface.settings();
+  },
+
+  // 启动时自动发现并绑定本机已有 CLI 与本机 CA；结果幂等，手动选择仍可用于替换/兜底。
+  autoConfigure(force) {
+    return autoConfigure(!!force);
   },
 
   // 列表里的网站图标：返回 { url: dataURL, retry }；取不到 url 为空字符串

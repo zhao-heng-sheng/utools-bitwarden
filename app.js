@@ -55,9 +55,13 @@ async function boot() {
   applyTheme();
   initSplitters();
   focusSearch();
+  if (window.vault && typeof window.vault.autoConfigure === 'function') {
+    status('正在自动识别本机 CLI 与 CA…', '');
+    try { await window.vault.autoConfigure(); } catch (_) {}
+  }
   const s = window.vault.settings();
   if (!s.cliExists) {
-    status('先到设置里指定 bw.exe 的位置', 'err');
+    status('未识别到可用的本机 bw.exe，可按设置页提示重试自动识别或手动选择', 'err');
     openSettings(true);
     return;
   }

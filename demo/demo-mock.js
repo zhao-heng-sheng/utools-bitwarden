@@ -28,6 +28,7 @@ const DEMO_FAVICONS = {
 const demo = { settings: { serverUrl: 'https://vault.example.com', email: 'you@example.com', theme: 'system', rememberPassword: false, cliPath: '', caPath: '' } };
 
 window.vault = {
+  autoConfigure: async () => ({ ok: true, ca: { ok: true, detected: false, already: true }, cli: { ok: true, detected: false, already: true } }),
   chooseCli: async () => ({ ok: true, path: "C:\\Bitwarden CLI\\bw.exe", version: "1.22.1" }),
   openDownload: () => ({ ok: true }),
   lockNow: async () => ({ ok: true }),

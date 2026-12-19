@@ -30,22 +30,22 @@ function openSettings(firstRun) {
     return Number.isNaN(d.getTime()) ? String(v || '未知') : d.toLocaleString('zh-CN', { hour12: false });
   };
 
-  // ① CLI：只允许原生文件选择框选本地 bw.exe；由 preload 验签并执行 --version
+  // ① CLI：启动时自动识别并验签绑定本机 bw.exe；手动选择保留为兜底/更换位置
   let cliOk = !!s.cliExists;
   const cliCard = el('div', 'cfgstep' + (cliOk ? ' done' : ''));
   const cliTitle = el('div', 'cfgstep-t');
-  cliTitle.textContent = cliOk ? '① Bitwarden CLI 已就绪' : '① 指定本地 Bitwarden CLI';
+  cliTitle.textContent = cliOk ? '① 本机 Bitwarden CLI 已自动识别' : '① 尚未识别到 Bitwarden CLI';
   cliCard.appendChild(cliTitle);
   const cliNote = el(
     'div',
     'cfgtip',
     cliOk
-      ? '当前使用：' + s.resolvedCli + '。路径只能通过下方按钮选择，不提供手动输入或自动探测。'
-      : '请先从 Bitwarden 官方发布页下载 CLI，解压后用下方按钮选中 bw.exe。插件会验证数字签名并运行 --version 确认可执行；不下载、不执行其他程序。'
+      ? '已自动发现并校验：' + s.resolvedCli + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。'
+      : '未在本机 PATH 与常见安装目录发现通过 Bitwarden 签名校验的 bw.exe。请从 Bitwarden 发布页下载 CLI 后重试，或在下方手动选中 bw.exe；插件不下载、不执行未验签程序。'
   );
   const cliBtns = el('div', 'cfgfle');
   const pickBtn = el('button', 'btn primary', cliOk ? '重新选择 bw.exe' : '选择 bw.exe');
-  const dlBtn = el('button', 'btn', '打开官方下载页');
+  const dlBtn = el('button', 'btn', '打开 Bitwarden CLI 下载页');
   cliBtns.appendChild(pickBtn);
   cliBtns.appendChild(dlBtn);
   cliCard.appendChild(cliBtns);
@@ -61,7 +61,7 @@ function openSettings(firstRun) {
       if (r.ok) {
         cliOk = true;
         cliCard.classList.add('done');
-        cliTitle.textContent = '① Bitwarden CLI 已就绪';
+        cliTitle.textContent = '① 本机 Bitwarden CLI 已自动识别';
         cliNote.textContent = '已选用 bw ' + r.version + '（签名发布者：' + (r.signer || '已验证') + '）：' + r.path;
         pickBtn.textContent = '重新选择 bw.exe';
       } else {
@@ -113,13 +113,13 @@ function openSettings(firstRun) {
     dlg.appendChild(state);
   }
 
-  // ③ CA：只读展示已有配置；新证书先选文件并展示指纹，确认后才导入“当前用户”根证书库
+  // ③ CA：启动时自动识别插件自有目录中的本机 CA；手动选择仍先展示指纹，确认后才导入“当前用户”根证书库
   const caCard = el('div', 'cfgstep');
-  caCard.appendChild(el('div', 'cfgstep-t', '③ CA 证书（可选）'));
+  caCard.appendChild(el('div', 'cfgstep-t', '③ CA 证书（自动识别，可选）'));
   const caStatus = el('div', 'cfgtip');
   const caDetail = el('div', 'ca-detail');
   const caBtns = el('div', 'cfgfle');
-  const chooseCaBtn = el('button', 'btn', '选择证书文件…');
+  const chooseCaBtn = el('button', 'btn', '手动选择证书文件…');
   const trustCaBtn = el('button', 'btn primary', '确认导入当前用户根证书');
   trustCaBtn.disabled = true;
   caBtns.appendChild(chooseCaBtn);
@@ -131,7 +131,7 @@ function openSettings(firstRun) {
     el(
       'div',
       'cfgtip',
-      '先选择本地 .pem / .crt / .cer（最大 128 KB），核对下方 SHA-256 指纹后才可确认。确认会把该 CA 导入当前 Windows 用户的“受信任的根证书颁发机构”，影响该用户对本机所有使用此根的站点/应用的信任；可随时选择新文件替换。未确认的选择不会生效。'
+      '启动时会自动识别本机插件目录内已有的有效 CA（PEM / CRT / CER，最大 128 KB）并用于 CLI 与图标请求，不会修改系统根证书库。下方手动选择后可核对指纹，确认导入才会把该 CA 写入当前 Windows 用户的“受信任的根证书颁发机构”；未确认的选择不会生效。'
     )
   );
   dlg.appendChild(caCard);
@@ -176,15 +176,15 @@ function openSettings(firstRun) {
       });
     } else {
       caDetail.classList.remove('pending');
-      if (currentCaExists) caDetail.appendChild(el('div', 'cfgtip', '当前配置的 CA 文件无法解析，请重新选择证书。'));
-      else caDetail.appendChild(el('div', 'cfgtip', '未配置 CA。使用自建 HTTPS 服务且需要自定义根证书时再选择。'));
+      if (currentCaExists) caDetail.appendChild(el('div', 'cfgtip', '当前配置的 CA 文件无法解析，请手动重新选择证书。'));
+      else caDetail.appendChild(el('div', 'cfgtip', '未自动识别到本机 CA。使用自建 HTTPS 服务且需要自定义根证书时再手动选择。'));
     }
   };
   caStatus.textContent = currentCaExists && currentCaInfo
     ? '当前已配置 CA：' + (currentCaInfo.sourceName || currentCaPath)
     : currentCaExists
-      ? '当前 CA 路径存在，但无法读取 / 解析为 CA 证书'
-      : '未配置 CA（使用系统信任的证书时无需设置）';
+      ? '当前 CA 路径存在，但无法读取 / 解析为有效 CA 证书'
+      : '未识别到本机 CA（使用系统信任的证书时无需设置）';
   renderCa();
   trustCaBtn.disabled = !pendingCa || caBusy;
   chooseCaBtn.disabled = caBusy;
@@ -200,7 +200,7 @@ function openSettings(firstRun) {
         pendingCa = null;
         caStatus.textContent = currentCaExists && currentCaInfo
           ? '当前已配置 CA：' + (currentCaInfo.sourceName || currentCaPath)
-          : '未配置 CA（使用系统信任的证书时无需设置）';
+          : '未识别到本机 CA（使用系统信任的证书时无需设置）';
         renderCa();
         return;
       }
@@ -305,7 +305,7 @@ function openSettings(firstRun) {
     const pwd = pwdI.value;
     if (!serverUrl || !email) return showMsg('err', '服务端地址和邮箱都要填。');
     if (!/^https?:\/\//i.test(serverUrl)) return showMsg('err', '服务端地址需要以 http:// 或 https:// 开头。');
-    if (!cliOk) return showMsg('err', '请先通过「选择 bw.exe」选定可用的 Bitwarden CLI。');
+    if (!cliOk) return showMsg('err', '尚未识别到可用 bw.exe，请先手动选择本地 Bitwarden CLI。');
     if (!pwd && !(remember && s.masterPersisted)) {
       return showMsg('err', '请输入主密码（临时会话不会自动保存；只有已加密保存并勾选记住时才能留空）。');
     }
