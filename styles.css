@@ -381,7 +381,24 @@ select.grow { flex: 1 1 auto; min-width: 0; }
   flex-direction: column;
   gap: 6px;
 }
-.cfgstep-t { font-weight: 600; color: var(--accent); }
+.cfgstep-t { font-weight: 600; color: var(--accent); display: flex; align-items: flex-start; gap: 7px; }
+.cfgstep.working { border-color: var(--accent); background: var(--accent-soft); }
+.cfgstep.error { border-color: var(--danger); background: var(--danger-soft); }
+.cfgstep.error .cfgstep-t { color: var(--danger); }
+.cfgspin {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+  box-sizing: border-box;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: cfgspin .75s linear infinite;
+}
+.cfgspin[hidden] { display: none; }
+@keyframes cfgspin { to { transform: rotate(360deg); } }
 .cfgstep .btn { align-self: flex-start; }
 .cfgstep.done { border-color: var(--line); background: var(--hover); }
 .cfgstep.done .cfgstep-t { color: var(--muted); }

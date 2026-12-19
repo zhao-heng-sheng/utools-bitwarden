@@ -57,7 +57,28 @@ async function boot() {
   focusSearch();
   if (window.vault && typeof window.vault.autoConfigure === 'function') {
     status('正在自动识别本机 CLI 与 CA…', '');
+    let autoWatch = null;
+    if (typeof window.vault.autoConfigureStatus === 'function') {
+      const tick = () => {
+        try {
+          const a = window.vault.autoConfigureStatus();
+          if (!a || !a.running) return;
+          const detail = a.cli && a.cli.message ? a.cli.message : a.message;
+          const ms = Math.max(0, Date.now() - (Number(a.startedAt) || Date.now()));
+          status(String(detail || a.message || '正在自动识别本机环境…') + ' · 已识别 ' + (ms < 10000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)) + ' 秒', '');
+        } catch (_) {}
+      };
+      tick();
+      autoWatch = setInterval(tick, 180);
+    }
     try { await window.vault.autoConfigure(); } catch (_) {}
+    finally {
+      if (autoWatch) clearInterval(autoWatch);
+    }
+    try {
+      const a = window.vault.autoConfigureStatus && window.vault.autoConfigureStatus();
+      if (a && !a.running && a.phase === 'failed') status(a.message || '自动识别失败，可在设置中重试或手动选择', 'err');
+    } catch (_) {}
   }
   const s = window.vault.settings();
   if (!s.cliExists) {

@@ -30,11 +30,22 @@ function openSettings(firstRun) {
     return Number.isNaN(d.getTime()) ? String(v || '未知') : d.toLocaleString('zh-CN', { hour12: false });
   };
 
-  // ① CLI：启动时自动识别并验签绑定本机 bw.exe；手动选择保留为兜底/更换位置
+  // ① CLI：自动识别期间持续轮询只读状态；手动选择仅在自动识别失败或更换位置时使用
   let cliOk = !!s.cliExists;
+  let cliBusy = false;
+  let cliManualNotice = '';
+  let autoWatchTimer = null;
+  let autoKickPending = false;
+  let autoKickRequested = false;
+  let closed = false;
   const cliCard = el('div', 'cfgstep' + (cliOk ? ' done' : ''));
   const cliTitle = el('div', 'cfgstep-t');
-  cliTitle.textContent = cliOk ? '① 本机 Bitwarden CLI 已自动识别' : '① 尚未识别到 Bitwarden CLI';
+  const cliSpin = el('span', 'cfgspin');
+  cliSpin.hidden = true;
+  cliSpin.setAttribute('aria-hidden', 'true');
+  const cliTitleText = el('span');
+  cliTitle.appendChild(cliSpin);
+  cliTitle.appendChild(cliTitleText);
   cliCard.appendChild(cliTitle);
   const cliNote = el(
     'div',
@@ -43,33 +54,119 @@ function openSettings(firstRun) {
       ? '已自动发现并校验：' + s.resolvedCli + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。'
       : '未在本机 PATH 与常见安装目录发现通过 Bitwarden 签名校验的 bw.exe。请从 Bitwarden 发布页下载 CLI 后重试，或在下方手动选中 bw.exe；插件不下载、不执行未验签程序。'
   );
+  cliNote.setAttribute('aria-live', 'polite');
   const cliBtns = el('div', 'cfgfle');
   const pickBtn = el('button', 'btn primary', cliOk ? '重新选择 bw.exe' : '选择 bw.exe');
+  const retryBtn = el('button', 'btn', '重新自动识别');
+  retryBtn.hidden = true;
   const dlBtn = el('button', 'btn', '打开 Bitwarden CLI 下载页');
   cliBtns.appendChild(pickBtn);
+  cliBtns.appendChild(retryBtn);
   cliBtns.appendChild(dlBtn);
   cliCard.appendChild(cliBtns);
   cliCard.appendChild(cliNote);
   dlg.appendChild(cliCard);
 
+  const setCliMode = (mode, title, note) => {
+    cliCard.classList.remove('working', 'done', 'error');
+    if (mode) cliCard.classList.add(mode);
+    cliSpin.hidden = mode !== 'working';
+    cliTitleText.textContent = title;
+    cliNote.textContent = note;
+  };
+  const elapsedText = (a) => {
+    if (!a || !a.running) return '';
+    const ms = Math.max(0, Date.now() - (Number(a.startedAt) || Date.now()));
+    return ' · 已识别 ' + (ms < 10000 ? (ms / 1000).toFixed(1) : String(Math.round(ms / 1000))) + ' 秒';
+  };
+  const statusReader = () => {
+    if (typeof window.vault.autoConfigureStatus !== 'function') return null;
+    try { return window.vault.autoConfigureStatus(); } catch (_) { return null; }
+  };
+
   dlBtn.onclick = () => window.vault.openDownload();
   pickBtn.onclick = async () => {
+    if (cliBusy) return;
+    cliBusy = true;
+    cliManualNotice = '';
     pickBtn.disabled = true;
+    retryBtn.hidden = true;
+    setCliMode(
+      'working',
+      '① 正在校验所选的 Bitwarden CLI…',
+      '正在核对 Authenticode 签名、Bitwarden 发行者与 --version；全部通过前不会执行或保存该程序。'
+    );
+    let r = null;
     try {
-      const r = await window.vault.chooseCli();
-      if (!r || r.canceled) return;
-      if (r.ok) {
+      r = await window.vault.chooseCli();
+      if (r && r.ok) {
         cliOk = true;
-        cliCard.classList.add('done');
-        cliTitle.textContent = '① 本机 Bitwarden CLI 已自动识别';
-        cliNote.textContent = '已选用 bw ' + r.version + '（签名发布者：' + (r.signer || '已验证') + '）：' + r.path;
         pickBtn.textContent = '重新选择 bw.exe';
-      } else {
-        cliNote.textContent = '没选中可用的 bw.exe：' + (r.message || '验证失败');
+        setCliMode(
+          'done',
+          '① 本机 Bitwarden CLI 已通过校验',
+          '已选用 bw ' + r.version + '（签名发布者：' + (r.signer || '已验证') + '）：' + r.path + '。插件绑定所选文件的 SHA-256。'
+        );
+        return;
       }
+      if (r && !r.canceled) {
+        cliOk = !!window.vault.settings().cliExists;
+        if (cliOk) {
+          cliManualNotice = '没选中可用的 bw.exe：' + (r.message || '验证失败') + '。已保留原来通过校验的 CLI。';
+          setCliMode('error', '① 所选文件未通过校验', cliManualNotice);
+        } else {
+          cliManualNotice = '没选中可用的 bw.exe：' + (r.message || '验证失败');
+          setCliMode('error', '① 所选文件未通过校验', cliManualNotice + '。请重新自动识别或换一个有效的 bw.exe。');
+        }
+      }
+    } catch (e) {
+      cliOk = !!window.vault.settings().cliExists;
+      cliManualNotice = '校验 CLI 时出错：' + ((e && e.message) || String(e));
+      setCliMode('error', cliOk ? '① CLI 校验未完成，保留原绑定' : '① CLI 校验失败', cliManualNotice);
     } finally {
+      cliBusy = false;
       pickBtn.disabled = false;
+      if (!cliOk && r && r.canceled) {
+        if (statusReader()) syncAutoConfig();
+        else {
+          setCliMode('', '① 尚未识别到 Bitwarden CLI', '未识别到可用的 bw.exe。可从发布页安装后点「重新自动识别」，或在下方手动选择。');
+          retryBtn.hidden = false;
+          retryBtn.disabled = false;
+        }
+      } else if (!cliOk) {
+        retryBtn.hidden = false;
+        retryBtn.disabled = false;
+      } else {
+        retryBtn.hidden = true;
+      }
     }
+  };
+  retryBtn.onclick = () => {
+    if (cliBusy || typeof window.vault.autoConfigure !== 'function') return;
+    cliManualNotice = '';
+    autoKickRequested = true;
+    autoKickPending = true;
+    setCliMode('working', '① 正在重新自动识别本机 Bitwarden CLI…', '正在检查本机候选，并逐个核对签名、发布者与版本…');
+    pickBtn.disabled = true;
+    retryBtn.disabled = true;
+    retryBtn.hidden = true;
+    startAutoWatch();
+    Promise.resolve()
+      .then(() => {
+        const p = window.vault.autoConfigure(true);
+        autoKickPending = false;
+        return p;
+      })
+      .catch((e) => {
+        cliManualNotice = '';
+        const why = (e && e.message) || String(e);
+        cliOk = !!window.vault.settings().cliExists;
+        setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择 bw.exe。');
+        pickBtn.disabled = false;
+        retryBtn.disabled = false;
+        retryBtn.hidden = false;
+      })
+      .finally(() => { autoKickPending = false; syncAutoConfig(); });
   };
 
   const urlI = field('服务端地址', inp('https://vault.example.com', s.serverUrl), 'Vaultwarden / Bitwarden 服务器地址，末尾不要带 /');
@@ -115,8 +212,15 @@ function openSettings(firstRun) {
 
   // ③ CA：启动时自动识别插件自有目录中的本机 CA；手动选择仍先展示指纹，确认后才导入“当前用户”根证书库
   const caCard = el('div', 'cfgstep');
-  caCard.appendChild(el('div', 'cfgstep-t', '③ CA 证书（自动识别，可选）'));
+  const caHead = el('div', 'cfgstep-t');
+  const caSpin = el('span', 'cfgspin');
+  caSpin.hidden = true;
+  caSpin.setAttribute('aria-hidden', 'true');
+  caHead.appendChild(caSpin);
+  caHead.appendChild(el('span', null, '③ CA 证书（自动识别，可选）'));
+  caCard.appendChild(caHead);
   const caStatus = el('div', 'cfgtip');
+  caStatus.setAttribute('aria-live', 'polite');
   const caDetail = el('div', 'ca-detail');
   const caBtns = el('div', 'cfgfle');
   const chooseCaBtn = el('button', 'btn', '手动选择证书文件…');
@@ -253,6 +357,159 @@ function openSettings(firstRun) {
     }
   };
 
+  let lastCaAutoSig = '';
+  const applyAutoCaState = (a) => {
+    if (caBusy || pendingCa) return;
+    const sig = [a.ca.status, a.ca.updatedAt, a.ca.path, a.ca.fingerprintSha256].join('|');
+    if (sig === lastCaAutoSig) return;
+    lastCaAutoSig = sig;
+    if (a.running && (a.ca.status === 'pending' || a.ca.status === 'idle')) {
+      caCard.classList.remove('done');
+      caCard.classList.add('working');
+      caSpin.hidden = false;
+      caStatus.textContent = '正在自动检查本机已有 CA 证书…' + elapsedText(a);
+      return;
+    }
+    caCard.classList.remove('working');
+    caSpin.hidden = true;
+    if (a.ca.status === 'success' || a.ca.status === 'already') {
+      const fresh = window.vault.settings();
+      currentCaExists = !!fresh.caExists;
+      currentCaInfo = fresh.caInfo;
+      currentCaPath = fresh.caPath || '';
+      caCard.classList.add('done');
+      const label = (currentCaInfo && currentCaInfo.sourceName) || '本机 CA 证书';
+      caStatus.textContent = (a.ca.status === 'already' ? '已自动复用当前托管 CA：' : '已自动识别并配置本机 CA：') + label + '（未修改 Windows 根证书库）';
+      renderCa();
+      return;
+    }
+    caCard.classList.remove('done');
+    if (a.ca.status === 'failure') {
+      caStatus.textContent = '未自动识别到本机 CA（可选项；使用系统信任证书时无需设置）';
+    }
+  };
+
+  const showAutoCliWorking = (a) => {
+    let title = '① 正在自动识别本机 Bitwarden CLI…';
+    if (a.phase === 'starting' || a.phase === 'checking_ca') title = '① 正在检查本机 CA 与 Bitwarden CLI…';
+    else if (a.cli.status === 'scanning') title = '① 正在扫描本机可用候选…';
+    else if (a.cli.status === 'verifying' && a.cli.stage === 'version') title = '① 正在检查候选 CLI 的版本…';
+    else if (a.cli.status === 'verifying') title = '① 正在校验候选 CLI 的签名与发行者…';
+    const detail = a.cli.status === 'pending' || !a.cli.message
+      ? (a.message || '正在检查本机环境…')
+      : a.cli.message;
+    const progress = a.cli.total ? '（候选 ' + Math.min(a.cli.index || 0, a.cli.total) + '/' + a.cli.total + '）' : '';
+    setCliMode('working', title, detail + progress + elapsedText(a));
+    pickBtn.disabled = true;
+    retryBtn.disabled = true;
+    retryBtn.hidden = true;
+  };
+
+  const showAutoCliDone = (a, fresh) => {
+    cliOk = true;
+    cliManualNotice = '';
+    const ver = a.cli.version ? '（bw ' + a.cli.version + '）' : '';
+    setCliMode(
+      'done',
+      '① 本机 Bitwarden CLI 已自动识别',
+      '已自动发现并校验：' + (fresh.resolvedCli || a.cli.path || '') + ver + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。'
+    );
+    pickBtn.textContent = '重新选择 bw.exe';
+    pickBtn.disabled = false;
+    retryBtn.disabled = false;
+    retryBtn.hidden = true;
+  };
+
+  const showAutoCliFailure = (a, extra) => {
+    cliOk = false;
+    const reason = extra || a.cli.error || a.cli.message || a.message || '未找到通过签名与版本校验的 bw.exe';
+    setCliMode(
+      'error',
+      '① 未能自动识别可用的 Bitwarden CLI',
+      '自动识别失败：' + reason + '。请从发布页安装 CLI 后点「重新自动识别」，或在下方手动选择 bw.exe；插件不执行未验签程序。'
+    );
+    pickBtn.textContent = '选择 bw.exe';
+    pickBtn.disabled = false;
+    retryBtn.disabled = false;
+    retryBtn.hidden = false;
+  };
+
+  const applyAutoSnapshot = (a) => {
+    applyAutoCaState(a);
+    if (cliBusy || cliManualNotice) return;
+    if (a.running) {
+      showAutoCliWorking(a);
+      return;
+    }
+    const fresh = window.vault.settings();
+    cliOk = !!fresh.cliExists;
+    if (cliOk) showAutoCliDone(a, fresh);
+    else if (a.phase === 'failed' || a.ok === false) showAutoCliFailure(a);
+    else if (a.phase === 'ready') showAutoCliFailure(a, '绑定文件未通过存在性或 SHA-256 检查，请重新识别');
+    else {
+      pickBtn.disabled = false;
+      retryBtn.disabled = false;
+      retryBtn.hidden = false;
+    }
+  };
+
+  const stopAutoWatch = () => {
+    if (!autoWatchTimer) return;
+    clearInterval(autoWatchTimer);
+    autoWatchTimer = null;
+  };
+  const startAutoWatch = () => {
+    if (closed || autoWatchTimer) return;
+    autoWatchTimer = setInterval(syncAutoConfig, 180);
+  };
+  const syncAutoConfig = () => {
+    if (closed || cliBusy) return;
+    const a = statusReader();
+    if (!a) {
+      stopAutoWatch();
+      return;
+    }
+    if (autoKickPending) {
+      startAutoWatch();
+      return;
+    }
+    if (a.running) {
+      applyAutoSnapshot(a);
+      startAutoWatch();
+      return;
+    }
+    if (a.phase === 'idle' && !cliManualNotice) {
+      if (autoKickRequested) {
+        stopAutoWatch();
+        return;
+      }
+      autoKickRequested = true;
+      autoKickPending = true;
+      setCliMode('working', '① 正在启动自动识别…', '将检查本机已有 CA 与 bw.exe；每个候选都须通过签名、发布者和版本校验。');
+      pickBtn.disabled = true;
+      retryBtn.hidden = true;
+      startAutoWatch();
+      Promise.resolve()
+        .then(() => {
+          const p = window.vault.autoConfigure();
+          autoKickPending = false;
+          return p;
+        })
+        .catch((e) => {
+          const why = (e && e.message) || String(e);
+          setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择 bw.exe。');
+          pickBtn.disabled = false;
+          retryBtn.disabled = false;
+          retryBtn.hidden = false;
+          stopAutoWatch();
+        })
+        .finally(() => { autoKickPending = false; syncAutoConfig(); });
+      return;
+    }
+    applyAutoSnapshot(a);
+    stopAutoWatch();
+  };
+
   // ④ 外观
   const themeSel = el('select', 'grow');
   [['system', '跟随系统'], ['light', '浅色（亮）'], ['dark', '深色（暗）']].forEach(([v, t]) => {
@@ -279,6 +536,8 @@ function openSettings(firstRun) {
 
   let saved = false;
   const close = () => {
+    closed = true;
+    stopAutoWatch();
     if (!saved) applyTheme(initialTheme);
     mask.remove();
   };
@@ -331,5 +590,6 @@ function openSettings(firstRun) {
       showMsg('err', '保存或测试失败：' + (e.message || String(e)));
     }
   };
+  syncAutoConfig();
   setTimeout(() => (firstRun && !cliOk ? pickBtn : urlI).focus(), 0);
 }

@@ -51,6 +51,18 @@ let encryptProbe = null;
 let lastCredentialFallback = false;
 let pendingCa = null; // { id, raw, x509, info, selectedAt }
 let autoConfigPromise = null;
+let autoConfigRun = 0;
+let autoConfigStatus = {
+  phase: 'idle',
+  running: false,
+  ok: null,
+  message: '尚未开始自动识别',
+  startedAt: 0,
+  finishedAt: 0,
+  updatedAt: 0,
+  cli: { status: 'idle', stage: '', message: '尚未检查本机 Bitwarden CLI', candidate: '', index: 0, total: 0, path: '', version: '', signer: '', sha256: '', error: '', updatedAt: 0 },
+  ca: { status: 'idle', message: '尚未检查本机 CA 证书', path: '', source: '', fingerprintSha256: '', error: '', updatedAt: 0 },
+};
 const lockListeners = new Set();
 
 /* ---------------- 系统加密（只允许 safeStorage / Windows DPAPI） ---------------- */
@@ -749,13 +761,79 @@ function detectCli() {
   return { path: selected, candidates: hints };
 }
 
-async function autoDetectCli() {
+function updateAutoCli(patch) {
+  const now = Date.now();
+  Object.assign(autoConfigStatus.cli, patch || {}, { updatedAt: now });
+  autoConfigStatus.updatedAt = now;
+}
+
+function updateAutoCa(ca) {
+  const now = Date.now();
+  const value = ca && ca.ok
+    ? {
+        status: ca.already ? 'already' : 'success',
+        message: ca.already ? '已复用当前有效的托管 CA 证书' : '已自动识别并配置本机 CA 证书',
+        path: ca.path || '',
+        source: ca.source || '',
+        fingerprintSha256: (ca.info && ca.info.fingerprintSha256) || '',
+        error: '',
+      }
+    : {
+        status: 'failure',
+        message: '未自动识别到可用的本机 CA（可选项）',
+        path: '',
+        source: '',
+        fingerprintSha256: '',
+        error: (ca && ca.message) || '未检测到本机可用的 CA 证书',
+      };
+  Object.assign(autoConfigStatus.ca, value, { updatedAt: now });
+  autoConfigStatus.updatedAt = now;
+}
+
+function snapshotAutoConfig() {
+  const s = autoConfigStatus;
+  return {
+    phase: s.phase,
+    running: s.running,
+    ok: s.ok,
+    message: s.message,
+    startedAt: s.startedAt,
+    finishedAt: s.finishedAt,
+    updatedAt: s.updatedAt,
+    cli: Object.assign({}, s.cli),
+    ca: Object.assign({}, s.ca),
+  };
+}
+
+async function autoDetectCli(runId) {
+  const alive = () => runId === undefined || runId === autoConfigRun;
   const cur = detectCli();
-  if (cur.path) return { ok: true, detected: false, already: true, path: cur.path };
+  if (cur.path) {
+    if (alive()) {
+      const old = readSettings();
+      updateAutoCli({
+        status: 'already', stage: 'done', message: '已检测到通过哈希绑定的 bw.exe，无需重新扫描',
+        candidate: cur.path, index: 0, total: 0, path: cur.path,
+        version: '', signer: '', sha256: old.cliHash || '', error: '',
+      });
+    }
+    return { ok: true, detected: false, already: true, path: cur.path };
+  }
   const s = readSettings();
   let firstFailure = '';
   const tried = new Set();
-  for (const candidate of localCliCandidates(s)) {
+  const candidates = localCliCandidates(s);
+  if (alive()) updateAutoCli({
+    status: 'scanning', stage: 'candidate', index: 0, total: candidates.length,
+    message: '正在检查本机候选可执行文件…',
+  });
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (!alive()) break;
+    updateAutoCli({
+      status: 'scanning', stage: 'candidate', candidate, index: i + 1, total: candidates.length,
+      message: '正在检查本机候选（' + (i + 1) + '/' + candidates.length + '）：' + candidate,
+    });
     let real = '';
     try {
       if (!exists(candidate)) continue;
@@ -764,12 +842,28 @@ async function autoDetectCli() {
     const key = real.toLowerCase();
     if (tried.has(key)) continue;
     tried.add(key);
-    const verified = await verifyCliBinary(real);
+    updateAutoCli({
+      status: 'verifying', stage: 'signature', candidate: real, index: i + 1, total: candidates.length,
+      message: '正在校验候选（' + (i + 1) + '/' + candidates.length + '）：' + real,
+    });
+    const verified = await verifyCliBinary(real, (stage, message) => {
+      if (!alive()) return;
+      updateAutoCli({ status: 'verifying', stage, candidate: real, message: message + '：' + real });
+    });
     if (!verified.ok) {
       if (!firstFailure) firstFailure = verified.message || '';
+      if (alive()) updateAutoCli({
+        status: 'scanning', stage: 'candidate', candidate: real, index: i + 1, total: candidates.length,
+        message: '候选未通过校验：' + (verified.message || '签名或版本无效') + '；继续检查…',
+      });
       continue;
     }
     saveSettingsInternal({ cliPath: verified.path, cliHash: verified.sha256 }, { allowCli: true });
+    if (alive()) updateAutoCli({
+      status: 'success', stage: 'done', candidate: verified.path, path: verified.path,
+      version: verified.version, signer: verified.subject, sha256: verified.sha256, error: '',
+      message: '已自动识别并校验 bw ' + verified.version + '，已绑定路径与文件 SHA-256',
+    });
     return {
       ok: true,
       detected: true,
@@ -779,7 +873,12 @@ async function autoDetectCli() {
       sha256: verified.sha256,
     };
   }
-  return { ok: false, detected: false, path: '', message: firstFailure || '未检测到本机可用的 bw.exe' };
+  const message = firstFailure || '未检测到本机可用的 bw.exe';
+  if (alive()) updateAutoCli({
+    status: 'failure', stage: 'failed', index: candidates.length, total: candidates.length,
+    error: message, message: '自动识别失败：' + message,
+  });
+  return { ok: false, detected: false, path: '', message };
 }
 
 function cliPath() {
@@ -828,7 +927,11 @@ function fileSha256Sync(file) {
   return hash;
 }
 
-async function verifyCliBinary(input) {
+async function verifyCliBinary(input, onStage) {
+  const stage = (name, message) => {
+    if (typeof onStage !== 'function') return;
+    try { onStage(name, message); } catch (_) {}
+  };
   let real = '';
   try {
     if (typeof input !== 'string' || !path.isAbsolute(input)) return { ok: false, message: '请选择一个绝对路径下的 bw.exe' };
@@ -843,6 +946,7 @@ async function verifyCliBinary(input) {
 
   // 先验 Windows Authenticode 与发行者，再执行任何代码；未验过不跑 --version。
   try {
+    stage('signature', '正在核验 Authenticode 签名与发布者（Bitwarden Inc.）');
     const ps = [
       "$ErrorActionPreference='Stop'",
       '$s=Get-AuthenticodeSignature -LiteralPath $env:BW_VERIFY_BIN',
@@ -860,6 +964,7 @@ async function verifyCliBinary(input) {
     if (!/CN\s*=\s*"?Bitwarden,?\s+Inc\.?"?(?:\s*,|\s*$)/i.test(subject)) {
       return { ok: false, message: 'bw.exe 的签名发行者不是 Bitwarden Inc.：' + subject.slice(0, 120) };
     }
+    stage('version', '签名与发布者有效，正在运行 --version 检查版本');
     const verOut = await runFile(real, ['--version'], { timeout: 15000 });
     const version = String(verOut.stdout || '').trim();
     if (!/^\d+\.\d+\.\d+/.test(version)) return { ok: false, message: 'bw.exe --version 返回异常：' + version.slice(0, 120) };
@@ -1308,22 +1413,72 @@ function autoDetectCa() {
   return { ok: false, detected: false, path: '', message: lastError || '未检测到本机可用的 CA 证书' };
 }
 
-async function autoConfigureInternal() {
-  const ca = autoDetectCa();
+async function autoConfigureInternal(runId) {
+  const alive = () => runId === undefined || runId === autoConfigRun;
+  let ca;
+  try { ca = autoDetectCa(); } catch (e) {
+    ca = { ok: false, detected: false, path: '', message: (e && e.message) || String(e) };
+  }
+  if (alive()) {
+    updateAutoCa(ca);
+    autoConfigStatus.phase = 'checking_cli';
+    autoConfigStatus.message = 'CA 检查结束，正在识别本机 Bitwarden CLI…';
+    autoConfigStatus.updatedAt = Date.now();
+  }
   let cli;
-  try { cli = await autoDetectCli(); } catch (e) {
+  try { cli = await autoDetectCli(runId); } catch (e) {
     cli = { ok: false, detected: false, path: '', message: (e && e.message) || String(e) };
+  }
+  if (alive()) {
+    if (!cli.ok) {
+      const message = cli.message || '未检测到本机可用的 bw.exe';
+      updateAutoCli({
+        status: 'failure', stage: 'failed', error: message,
+        message: '自动识别失败：' + message,
+      });
+    }
+    autoConfigStatus.running = false;
+    autoConfigStatus.ok = !!cli.ok;
+    autoConfigStatus.phase = cli.ok ? 'ready' : 'failed';
+    autoConfigStatus.finishedAt = Date.now();
+    autoConfigStatus.updatedAt = autoConfigStatus.finishedAt;
+    autoConfigStatus.message = cli.ok
+      ? '自动识别成功：已找到并校验可用的 Bitwarden CLI'
+      : '自动识别失败：未能找到通过签名与版本校验的 Bitwarden CLI';
   }
   return { ok: !!(ca.ok || cli.ok), ca, cli };
 }
 
 function autoConfigure(force) {
-  if (!force && autoConfigPromise) return autoConfigPromise;
-  autoConfigPromise = autoConfigureInternal().catch((e) => ({
-    ok: false,
-    ca: { ok: false, detected: false, path: '', message: (e && e.message) || String(e) },
-    cli: { ok: false, detected: false, path: '', message: (e && e.message) || String(e) },
-  }));
+  // 已结束的识别可 force 重跑；识别中无论是否 force 都复用当前任务，避免旧循环覆盖新状态。
+  if (autoConfigPromise && (!force || autoConfigStatus.running)) return autoConfigPromise;
+  const runId = ++autoConfigRun;
+  const now = Date.now();
+  autoConfigStatus = {
+    phase: 'starting',
+    running: true,
+    ok: null,
+    message: '正在开始自动识别本机 CLI 与 CA…',
+    startedAt: now,
+    finishedAt: 0,
+    updatedAt: now,
+    cli: { status: 'pending', stage: '', message: '等待检查本机 Bitwarden CLI…', candidate: '', index: 0, total: 0, path: '', version: '', signer: '', sha256: '', error: '', updatedAt: now },
+    ca: { status: 'pending', message: '等待检查本机 CA 证书…', path: '', source: '', fingerprintSha256: '', error: '', updatedAt: now },
+  };
+  autoConfigPromise = autoConfigureInternal(runId).catch((e) => {
+    const message = (e && e.message) || String(e);
+    const fail = { ok: false, detected: false, path: '', message };
+    if (runId === autoConfigRun) {
+      updateAutoCli({ status: 'failure', stage: 'failed', error: message, message: '自动识别失败：' + message });
+      autoConfigStatus.running = false;
+      autoConfigStatus.ok = false;
+      autoConfigStatus.phase = 'failed';
+      autoConfigStatus.finishedAt = Date.now();
+      autoConfigStatus.updatedAt = autoConfigStatus.finishedAt;
+      autoConfigStatus.message = '自动识别失败：' + message;
+    }
+    return { ok: false, ca: fail, cli: fail };
+  });
   return autoConfigPromise;
 }
 
@@ -1372,6 +1527,11 @@ const apiSurface = {
   // 启动时自动发现并绑定本机已有 CLI 与本机 CA；结果幂等，手动选择仍可用于替换/兜底。
   autoConfigure(force) {
     return autoConfigure(!!force);
+  },
+
+  // 供界面轮询识别阶段：只读内存快照，不暴露凭据，也不发起 I/O。
+  autoConfigureStatus() {
+    return snapshotAutoConfig();
   },
 
   // 列表里的网站图标：返回 { url: dataURL, retry }；取不到 url 为空字符串
