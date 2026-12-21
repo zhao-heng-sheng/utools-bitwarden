@@ -2,6 +2,13 @@
 /* ---------- 设置 / 首次运行向导 ---------- */
 function openSettings(firstRun) {
   const s = window.vault.settings();
+  const cliLabel = s.cliLabel || 'bw';
+  const cliVerify = s.cliVerify || '原生格式、版本与文件完整性';
+  const cliPublisherVerified = s.cliPublisherVerified !== false;
+  const credProtection = s.credentialProtection || '系统安全存储 safeStorage';
+  const caSystemStore = s.caSystemStore === true;
+  const caLocalOnly = '仅对本插件生效，不修改系统信任库';
+  const caConfirmLabel = caSystemStore ? '确认导入当前用户根证书' : '确认使用插件托管 CA';
   const initialTheme = s.theme || 'system';
   const mask = el('div', 'mask');
   const dlg = el('div', 'dialog cfg');
@@ -51,12 +58,14 @@ function openSettings(firstRun) {
     'div',
     'cfgtip',
     cliOk
-      ? '已自动发现并校验：' + s.resolvedCli + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。'
-      : '未在本机 PATH 与常见安装目录发现通过 Bitwarden 签名校验的 bw.exe。请从 Bitwarden 发布页下载 CLI 后重试，或在下方手动选中 bw.exe；插件不下载、不执行未验签程序。'
+      ? '已选用并校验：' + (s.platform === 'linux' ? s.resolvedCli + '。插件绑定文件 SHA-256；需要更换版本或位置时请重新手动选择。' : s.resolvedCli + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。')
+      : (s.platform === 'linux'
+        ? '未发现已绑定的原生 bw。Linux 不自动扫描 PATH 中的程序；请从 Bitwarden 发布页下载官方 CLI，点击下方按钮手动选择原生 ELF 文件，通过格式、版本与哈希绑定后使用（Linux 无统一发行者签名校验）。插件不下载二进制。'
+        : '未发现可用 Bitwarden CLI（' + cliLabel + '）。请从发布页安装或重新自动识别，或在下方手动选择原生可执行文件；只有通过' + cliVerify + '后才绑定。插件不下载、不执行候选程序。')
   );
   cliNote.setAttribute('aria-live', 'polite');
   const cliBtns = el('div', 'cfgfle');
-  const pickBtn = el('button', 'btn primary', cliOk ? '重新选择 bw.exe' : '选择 bw.exe');
+  const pickBtn = el('button', 'btn primary', cliOk ? '重新选择 ' + cliLabel : '选择 ' + cliLabel);
   const retryBtn = el('button', 'btn', '重新自动识别');
   retryBtn.hidden = true;
   const dlBtn = el('button', 'btn', '打开 Bitwarden CLI 下载页');
@@ -89,7 +98,7 @@ function openSettings(firstRun) {
     pickBtn.disabled = false;
     retryBtn.disabled = false;
     if (cliOk) {
-      pickBtn.textContent = '重新选择 bw.exe';
+      pickBtn.textContent = '重新选择 ' + cliLabel;
       retryBtn.hidden = true;
       setCliMode(
         'done',
@@ -97,9 +106,9 @@ function openSettings(firstRun) {
         '已保留当前绑定：' + (fresh.resolvedCli || '当前 CLI') + '。更换安装位置时可再次手动选择。'
       );
     } else {
-      pickBtn.textContent = '选择 bw.exe';
+      pickBtn.textContent = '选择 ' + cliLabel;
       retryBtn.hidden = false;
-      setCliMode('', '① 尚未识别到 Bitwarden CLI', '未识别到可用的 bw.exe。可从发布页安装后点「重新自动识别」，或在下方手动选择。');
+      setCliMode('', '① 尚未识别到 Bitwarden CLI', '未识别到可用的 ' + cliLabel + '。可从发布页安装后点「重新自动识别」，或在下方手动选择。');
     }
   };
 
@@ -113,29 +122,31 @@ function openSettings(firstRun) {
     setCliMode(
       'working',
       '① 正在校验所选的 Bitwarden CLI…',
-      '正在核对 Authenticode 签名、Bitwarden 发行者与 --version；全部通过前不会执行或保存该程序。'
+      '正在核对所选文件的' + cliVerify + '。只有通过核验后才会运行 --version 并绑定路径与 SHA-256。'
     );
     let r = null;
     try {
       r = await window.vault.chooseCli();
       if (r && r.ok) {
         cliOk = true;
-        pickBtn.textContent = '重新选择 bw.exe';
+        pickBtn.textContent = '重新选择 ' + cliLabel;
         setCliMode(
           'done',
           '① 本机 Bitwarden CLI 已通过校验',
-          '已选用 bw ' + r.version + '（签名发布者：' + (r.signer || '已验证') + '）：' + r.path + '。插件绑定所选文件的 SHA-256。'
+          '已选用 ' + cliLabel + ' ' + r.version + '（' + (r.publisherVerified && cliPublisherVerified
+            ? (s.platform === 'darwin' ? 'Developer ID 签名发布者：' : 'Authenticode 签名发布者：') + (r.signer || 'Bitwarden')
+            : 'Linux 原生 ELF；未验证厂家签名，已完成格式与版本检查') + '）：' + r.path + '。插件绑定所选文件的 SHA-256。'
         );
         return;
       }
       if (r && !r.canceled) {
         cliOk = !!window.vault.settings().cliExists;
         if (cliOk) {
-          cliManualNotice = '没选中可用的 bw.exe：' + (r.message || '验证失败') + '。已保留原来通过校验的 CLI。';
+          cliManualNotice = '所选文件未通过校验：' + (r.message || '验证失败') + '。已保留原来通过校验的 CLI。';
           setCliMode('error', '① 所选文件未通过校验', cliManualNotice);
         } else {
-          cliManualNotice = '没选中可用的 bw.exe：' + (r.message || '验证失败');
-          setCliMode('error', '① 所选文件未通过校验', cliManualNotice + '。请重新自动识别或换一个有效的 bw.exe。');
+          cliManualNotice = '所选文件未通过校验：' + (r.message || '验证失败');
+          setCliMode('error', '① 所选文件未通过校验', cliManualNotice + '。请重新自动识别或换一个有效的原生 ' + cliLabel + '。');
         }
       }
     } catch (e) {
@@ -167,7 +178,7 @@ function openSettings(firstRun) {
     cliManualNotice = '';
     autoKickRequested = true;
     autoKickPending = true;
-    setCliMode('working', '① 正在重新自动识别本机 Bitwarden CLI…', '正在检查本机候选，并逐个核对签名、发布者与版本…');
+    setCliMode('working', '① 正在重新自动识别本机 Bitwarden CLI…', '正在检查本机候选，并逐个核对' + cliVerify + '…');
     pickBtn.disabled = true;
     retryBtn.disabled = true;
     retryBtn.hidden = true;
@@ -182,7 +193,7 @@ function openSettings(firstRun) {
         cliManualNotice = '';
         const why = (e && e.message) || String(e);
         cliOk = !!window.vault.settings().cliExists;
-        setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择 bw.exe。');
+        setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择原生 ' + cliLabel + '。');
         pickBtn.disabled = false;
         retryBtn.disabled = false;
         retryBtn.hidden = false;
@@ -213,7 +224,7 @@ function openSettings(firstRun) {
       'span',
       null,
       encAvailable
-        ? '在本机记住主密码与 API Key（仅通过系统安全存储 safeStorage / DPAPI 加密后写入 settings.json；不勾选则只保留在本次会话内存中）'
+        ? '在本机记住主密码与 API Key（仅通过' + credProtection + '加密后写入 settings.json；不勾选则只保留在本次会话内存中）'
         : '当前系统安全存储不可用：主密码与 API Key 只保留在本次会话进程内，不写入磁盘；关闭或退出后需要重新输入。'
     )
   );
@@ -231,7 +242,7 @@ function openSettings(firstRun) {
     dlg.appendChild(state);
   }
 
-  // ③ CA：启动时自动识别插件自有目录中的本机 CA；手动选择仍先展示指纹，确认后才导入“当前用户”根证书库
+  // ③ CA：启动时自动识别插件自有目录中的本机 CA；手动选择仍先展示指纹，确认后导入系统存储或插件托管 PEM
   const caCard = el('div', 'cfgstep');
   const caHead = el('div', 'cfgstep-t');
   const caSpin = el('span', 'cfgspin');
@@ -245,7 +256,7 @@ function openSettings(firstRun) {
   const caDetail = el('div', 'ca-detail');
   const caBtns = el('div', 'cfgfle');
   const chooseCaBtn = el('button', 'btn', '手动选择证书文件…');
-  const trustCaBtn = el('button', 'btn primary', '确认导入当前用户根证书');
+  const trustCaBtn = el('button', 'btn primary', caConfirmLabel);
   trustCaBtn.disabled = true;
   caBtns.appendChild(chooseCaBtn);
   caBtns.appendChild(trustCaBtn);
@@ -256,7 +267,9 @@ function openSettings(firstRun) {
     el(
       'div',
       'cfgtip',
-      '启动时会自动识别本机插件目录内已有的有效 CA（PEM / CRT / CER，最大 128 KB）并用于 CLI 与图标请求，不会修改系统根证书库。下方手动选择后可核对指纹，确认导入才会把该 CA 写入当前 Windows 用户的“受信任的根证书颁发机构”；未确认的选择不会生效。'
+      '启动时会自动识别插件自有目录、当前绑定或 NODE_EXTRA_CA_CERTS 指向的有效 CA（PEM / CRT / CER，最大 128 KB），复制到托管 PEM 并用于本插件的 CLI 与图标请求。下方手动选择后可核对指纹；' + (caSystemStore
+        ? '确认后，托管 PEM 供插件使用，同时导入当前 Windows 用户的“受信任的根证书颁发机构”。'
+        : '确认后仅保存托管 PEM，不对操作系统或其他应用生效，也不修改系统信任库。') + '未确认的选择不会生效。'
     )
   );
   dlg.appendChild(caCard);
@@ -336,7 +349,7 @@ function openSettings(firstRun) {
         return;
       }
       pendingCa = r;
-      caStatus.textContent = '已选择证书文件，尚未导入。请仔细核对指纹与有效期，再点击「确认导入当前用户根证书」。';
+      caStatus.textContent = '已选择证书文件，尚未生效。请仔细核对指纹与有效期，再点击「' + caConfirmLabel + '」。';
       renderCa();
     } finally {
       caBusy = false;
@@ -350,9 +363,9 @@ function openSettings(firstRun) {
     caBusy = true;
     chooseCaBtn.disabled = true;
     trustCaBtn.disabled = true;
-    const oldText = trustCaBtn.textContent;
-    trustCaBtn.textContent = '导入中…';
-    caStatus.textContent = '正在导入当前 Windows 用户的根证书存储，请稍候…';
+    const oldText = caConfirmLabel;
+    trustCaBtn.textContent = caSystemStore ? '导入中…' : '保存中…';
+    caStatus.textContent = caSystemStore ? '正在导入当前 Windows 用户的根证书存储，请稍候…' : '正在保存插件托管 CA，请稍候…';
     try {
       const r = await window.vault.trustCa();
       pendingCa = null;
@@ -360,7 +373,7 @@ function openSettings(firstRun) {
       if (r && r.ok) {
         currentCaExists = true;
         currentCaInfo = r.cert || currentCaInfo;
-        caStatus.textContent = (r.message || '已导入当前用户根证书') + '。下次连接将使用这份 CA。';
+        caStatus.textContent = (r.message || (caSystemStore ? '已导入当前用户根证书' : '已保存插件托管 CA')) + '。下次连接将使用这份 CA。';
         renderCa();
       } else {
         caStatus.textContent = '导入失败：' + ((r && r.message) || '未知错误');
@@ -400,7 +413,7 @@ function openSettings(firstRun) {
       currentCaPath = fresh.caPath || '';
       caCard.classList.add('done');
       const label = (currentCaInfo && currentCaInfo.sourceName) || '本机 CA 证书';
-      caStatus.textContent = (a.ca.status === 'already' ? '已自动复用当前托管 CA：' : '已自动识别并配置本机 CA：') + label + '（未修改 Windows 根证书库）';
+      caStatus.textContent = (a.ca.status === 'already' ? '已自动复用当前托管 CA：' : '已自动识别并配置本机 CA：') + label + (caSystemStore ? '（自动识别未修改 Windows 根证书库）' : '（已复制到插件托管 PEM，仅本插件使用）');
       renderCa();
       return;
     }
@@ -415,7 +428,7 @@ function openSettings(firstRun) {
     if (a.phase === 'starting' || a.phase === 'checking_ca') title = '① 正在检查本机 CA 与 Bitwarden CLI…';
     else if (a.cli.status === 'scanning') title = '① 正在扫描本机可用候选…';
     else if (a.cli.status === 'verifying' && a.cli.stage === 'version') title = '① 正在检查候选 CLI 的版本…';
-    else if (a.cli.status === 'verifying') title = '① 正在校验候选 CLI 的签名与发行者…';
+    else if (a.cli.status === 'verifying') title = '① 正在校验候选 CLI：' + cliVerify + '…';
     const detail = a.cli.status === 'pending' || !a.cli.message
       ? (a.message || '正在检查本机环境…')
       : a.cli.message;
@@ -432,10 +445,10 @@ function openSettings(firstRun) {
     const ver = a.cli.version ? '（bw ' + a.cli.version + '）' : '';
     setCliMode(
       'done',
-      '① 本机 Bitwarden CLI 已自动识别',
-      '已自动发现并校验：' + (fresh.resolvedCli || a.cli.path || '') + ver + '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。'
+      '① 本机 Bitwarden CLI ' + (s.platform === 'linux' ? '已选用并校验' : '已自动识别并校验'),
+      '已选用并校验：' + (fresh.resolvedCli || a.cli.path || '') + ver + (s.platform === 'linux' ? '。插件绑定文件 SHA-256；需要更换版本或位置时请重新手动选择。' : '。插件绑定文件 SHA-256；更换安装位置时可在下方手动选择。')
     );
-    pickBtn.textContent = '重新选择 bw.exe';
+    pickBtn.textContent = '重新选择 ' + cliLabel;
     pickBtn.disabled = false;
     retryBtn.disabled = false;
     retryBtn.hidden = true;
@@ -443,13 +456,13 @@ function openSettings(firstRun) {
 
   const showAutoCliFailure = (a, extra) => {
     cliOk = false;
-    const reason = extra || a.cli.error || a.cli.message || a.message || '未找到通过签名与版本校验的 bw.exe';
+    const reason = extra || a.cli.error || a.cli.message || a.message || '未找到通过校验的 ' + cliLabel;
     setCliMode(
       'error',
       '① 未能自动识别可用的 Bitwarden CLI',
-      '自动识别失败：' + reason + '。请从发布页安装 CLI 后点「重新自动识别」，或在下方手动选择 bw.exe；插件不执行未验签程序。'
+      '自动识别失败：' + reason + '。请从发布页安装 CLI 后点「重新自动识别」，或在下方手动选择原生 ' + cliLabel + '；插件不执行未通过核验的候选程序。'
     );
-    pickBtn.textContent = '选择 bw.exe';
+    pickBtn.textContent = '选择 ' + cliLabel;
     pickBtn.disabled = false;
     retryBtn.disabled = false;
     retryBtn.hidden = false;
@@ -506,7 +519,7 @@ function openSettings(firstRun) {
       }
       autoKickRequested = true;
       autoKickPending = true;
-      setCliMode('working', '① 正在启动自动识别…', '将检查本机已有 CA 与 bw.exe；每个候选都须通过签名、发布者和版本校验。');
+      setCliMode('working', '① 正在启动自动识别…', '将检查本机已有 CA 与 ' + cliLabel + '；仅绑定通过' + cliVerify + '的候选。Linux 需手动选择原生 bw。');
       pickBtn.disabled = true;
       retryBtn.hidden = true;
       startAutoWatch();
@@ -518,7 +531,7 @@ function openSettings(firstRun) {
         })
         .catch((e) => {
           const why = (e && e.message) || String(e);
-          setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择 bw.exe。');
+          setCliMode('error', '① 自动识别异常', '自动识别异常：' + why + '。可重新尝试或手动选择原生 ' + cliLabel + '。');
           pickBtn.disabled = false;
           retryBtn.disabled = false;
           retryBtn.hidden = false;
@@ -585,7 +598,7 @@ function openSettings(firstRun) {
     const pwd = pwdI.value;
     if (!serverUrl || !email) return showMsg('err', '服务端地址和邮箱都要填。');
     if (!/^https?:\/\//i.test(serverUrl)) return showMsg('err', '服务端地址需要以 http:// 或 https:// 开头。');
-    if (!cliOk) return showMsg('err', '尚未识别到可用 bw.exe，请先手动选择本地 Bitwarden CLI。');
+    if (!cliOk) return showMsg('err', '尚未识别到可用 ' + cliLabel + '，请先手动选择本地 Bitwarden CLI。');
     if (!pwd && !(remember && s.masterPersisted)) {
       return showMsg('err', '请输入主密码（临时会话不会自动保存；只有已加密保存并勾选记住时才能留空）。');
     }

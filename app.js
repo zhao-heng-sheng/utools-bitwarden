@@ -82,7 +82,7 @@ async function boot() {
   }
   const s = window.vault.settings();
   if (!s.cliExists) {
-    status('未识别到可用的本机 bw.exe，可按设置页提示重试自动识别或手动选择', 'err');
+    status('未识别到可用的本机 Bitwarden CLI（' + ((window.vault.settings().cliLabel) || 'bw') + '），可按设置页提示重试自动识别或手动选择', 'err');
     openSettings(true);
     return;
   }

@@ -2,7 +2,7 @@
   "pluginName": "Bitwarden 密码库助手（第三方）",
   "description": "独立第三方助手：面向自建 Bitwarden / Vaultwarden，查看和编辑密码库全部字段，保存即同步回服务端；与 Bitwarden, Inc. 无关联，未获其认可或背书。",
   "author": "zhao-heng-sheng",
-  "version": "1.0.11",
+  "version": "1.0.13",
   "main": "index.html",
   "logo": "logo.png",
   "preload": "preload.js",
@@ -13,6 +13,11 @@
       "cmds": [
         "密码库",
         "bwv"
+      ],
+      "platform": [
+        "win32",
+        "darwin",
+        "linux"
       ]
     },
     {
@@ -20,6 +25,11 @@
       "explain": "在密码库里新建一条登录密码",
       "cmds": [
         "添加密码"
+      ],
+      "platform": [
+        "win32",
+        "darwin",
+        "linux"
       ]
     },
     {
@@ -28,6 +38,11 @@
       "cmds": [
         "生成密码",
         "随机密码"
+      ],
+      "platform": [
+        "win32",
+        "darwin",
+        "linux"
       ]
     }
   ],

@@ -6,7 +6,7 @@
 
 - 数据只在你的电脑和你的服务器之间流动，没有中转、没有遥测。
 - 界面是原生 HTML/CSS/JS，无框架、无构建步骤，装完即用。
-- 数据通道是本机的 Bitwarden CLI（`bw`），由你自己安装、自己掌控。
+- 数据通道是本机的 Bitwarden CLI（Windows 为 `bw.exe`，macOS / Linux 为 `bw`），由你自己安装、自己掌控。
 
 ![主界面](screenshot/main.png)
 
@@ -54,17 +54,15 @@
 
 ## 前置：自己装一份 Bitwarden CLI
 
-插件**不下载、也不打包** CLI——请从 Bitwarden CLI 发布页自行安装，版本与来源都由你把关。
+插件**不下载、也不打包** CLI，也不代执行安装脚本。请从 [Bitwarden CLI 官方发布页](https://github.com/bitwarden/cli/releases) 安装适用于当前系统的原生 CLI。插件启动时按平台核验并绑定，具体规则如下：
 
-```powershell
-# 方式 A：npm
-npm install -g @bitwarden/cli
+| 平台 | 选择 CLI | 执行 `--version` 前的核验 |
+| --- | --- | --- |
+| Windows | 在受限安装位置、插件自有 `bin` 目录、常见安装目录及 PATH 中自动探测，也可用原生对话框更换 `bw.exe` | Authenticode 有效，发行者为 Bitwarden Inc. |
+| macOS | 在常见安装目录、插件自有 `bin` 目录及 PATH 中自动探测，也可用原生对话框更换 `bw` | 原生 Mach-O；`codesign --verify --strict` 必须满足指定的 Bitwarden Developer ID 要求（Team `LTZ2PFU5D6`），显示信息核对官方发行者和 Hardened Runtime |
+| Linux | **只使用已绑定文件或手动选择**；不自动扫描 PATH 中的程序 | 原生 ELF、`--version` 可运行、文件 SHA-256 绑定。Linux 不验证厂家发行者签名，需由用户从官方发布源取得 CLI |
 
-# 方式 B：从 Bitwarden CLI 的 Release 下载解压后，把 bw.exe 所在目录加进 PATH
-# https://github.com/bitwarden/cli/releases
-```
-
-安装后直接启动插件即可，无需手动配置：启动时会在当前已绑定路径、插件数据目录的 `bin\bw.exe`、用户本地应用目录与常见 Program Files 安装目录，以及 PATH 各目录中的 `bw.exe` 查找候选。每个候选都必须先通过 Authenticode 签名校验（状态有效且发布者 Subject 为 Bitwarden Inc.），再执行 `bw --version` 成功，才会把该文件的绝对路径与 SHA-256 自动写入设置；未通过校验的候选不会执行版本命令，也不会被绑定。以后文件发生变化（例如升级 CLI）时旧哈希立即失效，不会运行变化后的文件；下次启动或手动重新选择会重新验签并绑定。设置页始终保留原生文件对话框用于更换位置，不接受手填路径或 `.cmd`/`.bat` 转发脚本。
+以上核验均先完成发行者检查（平台支持时），通过后才执行版本命令并保存绝对路径与 SHA-256。以后每次执行会重新核对文件摘要，变化后的文件不会被自动当作原绑定使用；Windows / macOS 可重新核验绑定新版本，Linux 需重新手动选定原生文件。未通过核验的候选不执行；不接受手填路径、`.cmd` / `.bat` 或解释器包装脚本。
 
 ## 首次配置
 
@@ -75,22 +73,23 @@ npm install -g @bitwarden/cli
 | 服务端地址 | 例如 `https://vault.example.com`，Bitwarden 云填 `https://vault.bitwarden.com` |
 | 邮箱 | 密码库账号邮箱 |
 | 主密码 | 仅用于本机 `bw unlock`；默认只在本次会话内保存，不勾选即不落盘 |
-| bw.exe | 启动时自动查找并完成签名、版本和 SHA-256 校验；也可用「选择 bw.exe」原生对话框更换位置 |
-| CA 证书 | 可选。启动时自动识别有效 CA 并写入插件配置，不修改系统信任库；手动更换时先选定 PEM/DER，核对 SHA-256、主题、颁发者与有效期，再确认导入 |
+| CLI | 按当前平台自动核验（Linux 需手动选定原生 `bw`），也可通过原生对话框更换位置；规则见上文 |
+| CA 证书 | 可选。启动时自动识别有效 CA，仅复制到插件托管 PEM；手动更换时先选定 PEM/DER，核对 SHA-256、主题、颁发者与有效期，再确认。Windows 可导入当前用户根证书库，macOS / Linux 仅保存插件托管 PEM |
 
-配置写入 `%USERPROFILE%\.utools-vault\settings.json`。其中密码/API Key 只有在系统安全存储可用且用户明确勾选「记住」时才以 Electron `safeStorage` 或 Windows DPAPI 密文保存；否则只保留在本次进程内。
+数据写入当前用户的 `.utools-vault` 目录（Windows 为 `%USERPROFILE%\.utools-vault`，macOS / Linux 为 `~/.utools-vault`）。主密码与 API Key 只有在系统安全存储可用且用户明确勾选「记住」时才以密文保存；Windows 为 Electron `safeStorage`（不可用时使用当前用户 DPAPI），macOS 使用系统钥匙串，Linux 只接受真实桌面密钥环。否则只保留在本次进程内，不提供明文回退。
 
 ## 数据与安全
 
-- **凭据加密存放**：主密码与 API Key 默认不落盘；只有系统安全存储可用且用户明确勾选时才用 Electron `safeStorage` 加密，退化到 Windows DPAPI；不可用时不提供「记住」选项，不写明文。旧版明文配置在读取时尝试迁移加密，不能加密则删除。
-- **CLI 自动识别与完整性绑定**：启动时只在受限的本机安装位置和 PATH 中查找 `bw.exe`，只接受 `.exe`；逐个验证 Authenticode 签名（有效且发布者匹配 Bitwarden Inc.）、`bw --version` 成功后，用文件 SHA-256 绑定。每次执行前检查哈希，文件变化即拒绝；不会自动执行未通过校验的程序。非 `.exe`、相对路径与手填路径均不接受。
-- **CA 自动识别但不动系统根证书**：启动时只扫描插件托管 CA、`NODE_EXTRA_CA_CERTS` 指向的单个文件，以及 `%USERPROFILE%\.utools-vault\ca` 下的 PEM/CRT/CER（单文件最大 128 KB）。只有尚未过期、已生效且 Basic Constraints 标记为 CA 的单个证书才会复制为插件托管的 `trusted-ca.pem` 并写入插件配置，不调用 `certutil`、不修改 Windows 根证书库。手动选择证书时，先展示摘要/主体/颁发者/有效期，用户确认后才把 DER 副本导入当前用户 `Root`；导入根证书会信任该 CA 签发的证书，请只信任自己控制的 CA。
+- **凭据不落明文**：主密码与 API Key 默认只留在本次会话内存；用户明确勾选「记住」且系统安全存储可用时，才通过 Electron `safeStorage` 保存密文。Windows 在 `safeStorage` 不可用时退到当前用户 DPAPI；macOS 使用系统钥匙串；Linux 仅接受 Electron 报告的真实桌面密钥环（`gnome_libsecret`、`kwallet`、`kwallet5`、`kwallet6`），拒绝用硬编码口令的 `basic_text`、未知或无法确认的后端。加密不可用时禁用「记住」，不写明文；读取旧配置时仅在可加密时迁移，否则删除不适用密文（例如迁移到 macOS / Linux 后的旧 Windows DPAPI 密文）。
+- **CLI 分平台核验与完整性绑定**：Windows 验证 Authenticode 状态及 Bitwarden Inc. 发行者；macOS 除限定 Developer ID 发行者和 Team 外，还要求签名完整性通过及 Hardened Runtime；Linux 明确只做原生 ELF、版本与 SHA-256 绑定，不声称有厂家签名校验，也不扫描 PATH 自动信任。各平台的候选来源见上文，手动选择只走原生对话框。文件摘要每次重新计算；变化后的文件不能沿用旧绑定。调用一律使用参数数组，不经 shell。
+- **CA 自动识别只由插件托管**：启动时只检查插件自己的 `trusted-ca.pem`、`NODE_EXTRA_CA_CERTS` 指向的单个文件，以及数据目录下 `ca` 中的 PEM / CRT / CER（单文件最大 128 KB）。只接受当前有效、Basic Constraints 标记为 CA 的单个证书，将其复制为插件托管 PEM 并用于本插件的 CLI 与图标请求。自动识别不写系统根证书库，也不调用系统证书导入工具。
+- **手动证书确认按平台生效**：先由原生对话框选定并展示 SHA-256、主体、颁发者与有效期，再经用户确认；取消、超期或失败的选择不生效。Windows 使用 `certutil` 导入当前用户的 `Root` 存储，只导入自己控制的 CA；macOS / Linux 仅保存权限 0600 的插件托管 PEM，不调用 `certutil`、不修改系统信任库，也不对其他应用生效。
 - **会话不落盘**：`bw unlock` 拿到的会话密钥只存在内存里，不进磁盘；进程退出即失效。
 - **自动锁定**：空闲 5 分钟自动锁定，退出插件 60 秒后自动锁定；设置页有「立即锁定」。
-- **只在本地通信**：`bw serve` 绑定 `127.0.0.1:1808x`，密码库读写只跟它说话，由它与你的服务端通信。
+- **只在本地通信**：`bw serve` 绑定 `127.0.0.1:1808x`，密码库读写只跟它说话，由它与你的服务端通信。回收服务时 Windows 清理对应子进程树，macOS / Linux 只向已核实的插件自有进程组发信号；旧服务身份不明时不盲目终止外部进程。
 - **渲染层无 Node 权限**：文件与进程操作全部在 `preload.js`，页面只能调用白名单方法。
 - **不拼 shell**：调用 `bw` 一律走 `execFile` + 参数数组，不经 shell，参数里的内容不会被当成命令解释。
-- **网站图标来源**：只向设置中自有的 Bitwarden / Vaultwarden 服务端请求 `GET /icons/{host}/icon.png`，不向条目里的目标网站发请求，也不带 Cookie 或 Authorization；HTTPS 使用系统根证书并兼容已确认的托管 CA。重定向仅允许留在同一服务端 origin，超时 3.5 秒（含重定向），最多 3 次重定向、3 个并发，单响应上限 512 KB。按文件头识别 PNG / JPEG / GIF / ICO / WebP / BMP，并按域名去重。图片缓存为本机 `~/.utools-vault/icons/<sha256(host)>.json`（0600，最长 30 天，单条上限 700 KB 的 base64 图片数据）。
+- **网站图标来源**：只向设置中自有的 Bitwarden / Vaultwarden 服务端请求 `GET /icons/{host}/icon.png`，不向条目里的目标网站发请求，也不带 Cookie 或 Authorization；HTTPS 使用系统根证书并兼容已确认的插件托管 CA；重定向仅允许留在同一服务端 origin，超时 3.5 秒（含重定向），最多 3 次重定向、3 个并发，单响应上限 512 KB。按文件头识别 PNG / JPEG / GIF / ICO / WebP / BMP，并按域名去重。图片缓存为本机 `~/.utools-vault/icons/<sha256(host)>.json`（0600，最长 30 天，单条上限 700 KB 的 base64 图片数据）。
 - **外链仅限 HTTP(S)**：条目网址的「在浏览器打开」只允许 `http://` 和 `https://`，拒绝 `file:`、`javascript:`、`ms-msdt:` 等协议。
 - **无第三方请求**：除上述自建服务端的图标请求外，插件不访问第三方接口，不收集、不上报任何数据。
 
@@ -115,10 +114,16 @@ npm install -g @bitwarden/cli
 服务端不可达。检查地址、端口、内网/VPN 通路。
 
 **`unable to verify the first certificate`**
-自建服务用了自签名或私有 CA 证书。把 CA 的 PEM/CRT/CER 放到 `%USERPROFILE%\.utools-vault\ca`（或让 `NODE_EXTRA_CA_CERTS` 指向该单个文件），重启插件会自动识别并用于 CLI 与图标请求；这只写入插件配置。也可以在设置页点「手动选择证书文件…」，核对指纹、主体、颁发者与有效期后点「确认导入当前用户根证书」，把该 CA 导入当前用户根证书区（不需要管理员）。自动识别不会改写系统根证书库。
 
-**提示找不到 bw.exe**
-先从 Bitwarden CLI 的 Release 下载安装。插件启动会自动在受限安装位置和 PATH 中查找并验签；若仍未找到，可把 `bw.exe` 放到 `%USERPROFILE%\.utools-vault\bin\bw.exe`、常见安装目录或 PATH 后重新打开插件，也可以在设置里点「选择 bw.exe」手动更换位置。若提示签名或版本校验失败，请确认文件来自 Bitwarden 发布包且未被替换/修改；升级 CLI 或文件哈希变化后，下次自动识别或手动选择会重新验签绑定。
+自建服务用了自签名或私有 CA。将 CA 的单个 PEM/CRT/CER 放到数据目录的 `ca` 子目录（Windows `%USERPROFILE%\.utools-vault\ca`，macOS / Linux `~/.utools-vault/ca`），或让 `NODE_EXTRA_CA_CERTS` 指向该文件，重启插件后自动识别为插件托管 PEM。也可以在设置里手动选择并核对指纹：Windows 确认后会导入当前用户根证书区（无需管理员），macOS / Linux 只保存插件托管 CA，仅对本插件的 CLI 与图标请求生效，不改系统信任库。
+
+**提示找不到 CLI，或签名 / 格式校验失败**
+
+从官方发布页安装适用于当前系统的原生 CLI。Windows 可尝试把 `bw.exe` 放到 `%USERPROFILE%\.utools-vault\bin\bw.exe`、常见安装目录或 PATH，再重新自动识别；macOS 可安装到官方常用位置 / Homebrew 目录或 PATH，再点「重新自动识别」；Linux 请在设置中点「选择 bw」手动选定原生 ELF 文件。校验失败时确认文件来源正确且未被替换或修改。升级或替换文件后旧摘要失效，需要重新通过核验绑定；Linux 需重新手动选择。
+
+**Linux 为什么不提供「记住凭据」**
+
+系统没有可确认的桌面密钥环，或 Electron 报告的后端为 `basic_text` / 未知时，插件不会把硬编码口令的混淆结果当作加密，也不会写明文。改用支持真实密钥环的桌面会话后重启插件；在此之前只在本次会话内存中保存凭据。
 
 ## 目录结构
 
@@ -135,21 +140,38 @@ js/
   ui.js           # 列表 / 详情 / 分组渲染
   settings.js     # 设置弹窗与首次向导
 demo/             # 离线演示（虚构数据）
-tests/            # 自检脚本
+tests/            # 静态自查、离线回归与公开测试 CA 夹具
 screenshot/       # 截图
 ```
 
 ## 开发
 
 ```bash
-npm test          # 自检：语法、清单、渲染层隔离、无外链、无本机痕迹
+npm test               # 静态自查 + 离线服务端回归 + 离线平台分支回归
+npm run test:server    # 服务端切换、读回核实与会话边界（27 项）
+npm run test:platform  # 三平台条件分支、凭据、证书、进程归属（13 项）
+npm run check          # 仅静态自查
 ```
 
-改完代码，在 uTools 开发者工具里「卸载（开发模式）→ 安装 → 打开」，否则 uTools 会用缓存的旧代码。页面资源带 `?v=` 版本号，改动后记得加一。
+测试在 Node `vm` 中加载实际 `preload.js`，使用临时目录、虚构凭据、模拟 CLI / HTTP / 系统工具，不执行真实 `bw`、不读取真实密码库、不调用系统信任工具。`tests/fixtures/offline-test-ca.pem` 是公开的离线测试 CA 证书，无对应私钥。CI 配置为在 Ubuntu、macOS、Windows 上以 Node 20 执行 `npm test`；跨平台模拟验证不等同于真实系统验收。
+
+改完代码，在 uTools 开发者工具里「卸载（开发模式）→ 安装 → 打开」，否则 uTools 会用缓存的旧代码。页面资源带 `?v=` 版本号，修改后需同步递增。
 
 `bw serve` 的响应是 `{ success, data }`，新建条目/分组的 id 在 `data.id` 里。
 
+## 平台支持
+
+支持 Windows、macOS 与 Linux。三个 uTools 功能均在清单中声明 `platform: ["win32", "darwin", "linux"]`，该字段遵循 [uTools 官方插件清单文档](https://www.u-tools.cn/docs/development/plugin-json.html) 的 `features[].platform`。三个平台分别使用自己的 CLI 校验、凭据保护、证书信任与进程核对逻辑，差异见上文；不适用的系统安全存储不会作为加密回退。
+
 ## 更新日志
+
+**1.0.13**（2026-12-21）
+
+- **全平台支持**：三个 uTools 功能均声明支持 `win32`、`darwin`、`linux`。Windows 保留 Authenticode、DPAPI 与用户根证书库；macOS 新增限定 Bitwarden Developer ID / Team 与 Hardened Runtime 的 CLI 校验、原生钥匙串凭据保护；Linux 使用原生 ELF 手动选择、版本与 SHA-256 绑定、仅接受真实密钥环及插件托管 PEM。界面按当前系统显示正确的能力文案，不把 Linux 的文件哈希绑定写成发行者签名。
+- **服务端切换失败立即中止**：只执行地址设置和读回核实。切换命令失败、报告成功却未生效、读回异常或地址不一致，都明确报错并停止；不登录、不解锁、不启动本地服务，不写 `lastServer` / `lastUnlock`。解锁及连接测试、状态接口在登录前后复核实际地址，地址漂移即丢弃会话。
+- **异步操作不跨设置生效**：保存设置立即废止旧会话、回收旧服务；排队或等待返回的旧调用不能启动服务、返回旧库数据或污染新地址证明。等待就绪的服务若遇设置变更会被回收。
+- **各平台原生资源处理**：POSIX 服务使用独立进程组；Linux 从 `/proc` 核对进程与监听 inode，macOS 从 `ps` / `lsof` 核对进程和端口，仅在归属明确时终止自有服务。新增回归覆盖 POSIX 服务释放和进程归属，发现并修复 Linux 回环监听匹配缺陷：TCP 表中 IPv4 映射到 IPv6 的回环地址及 IPv4 分支必须按小写十六进制判断。手动 CA 在 macOS / Linux 只写插件托管 PEM；Windows 导入失败不发布新托管文件。CLI 摘要不缓存，避免文件同长度同时间戳改写后复用旧摘要。
+- **回归与文档**：新增离线服务端 27 项、平台分支 13 项回归；`npm test` 同时执行原静态自查。测试使用模拟平台和虚构凭据，真实 macOS / Linux 的官方 CLI、钥匙串、证书链和进程行为仍需对应实机验收。
 
 **1.0.11**（2026-12-19）
 

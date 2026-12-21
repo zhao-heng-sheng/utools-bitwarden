@@ -1,10 +1,12 @@
 {
   "name": "utools-bitwarden-vault",
-  "version": "1.0.10",
+  "version": "1.0.13",
   "private": true,
   "description": "uTools 插件：自建 Bitwarden / Vaultwarden 密码库的查看与编辑",
   "scripts": {
-    "test": "node tests/check.js . --repo",
+    "test": "node tests/check.js . --repo && node tests/server-verification.test.js && node tests/platform-verification.test.js",
+    "test:server": "node tests/server-verification.test.js",
+    "test:platform": "node tests/platform-verification.test.js",
     "check": "node tests/check.js . --repo"
   },
   "license": "MIT"

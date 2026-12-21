@@ -4,9 +4,9 @@
 // 走它自己的 HTTP 接口读写全量字段（比反复起 CLI 快两个数量级）。
 //
 // 安全边界（按 uTools 插件自查规范）：
-//   * 不下载任何外部二进制；bw.exe 由用户自行安装，启动时只对候选逐一验签后才绑定和执行；
+//   * 不下载任何外部二进制；用户自行安装 bw，启动时先按平台核验再绑定和执行；
 //   * 主密码 / API Key 不落明文：优先 Electron safeStorage（系统钥匙串），
-//     退化为 Windows DPAPI（当前用户）；文件保持 0600；
+//     Windows 无 safeStorage 时退化为当前用户 DPAPI；macOS 使用钥匙串，Linux 仅接受真实密钥环；文件保持 0600；
 //   * 解锁会话只放内存，不写盘；
 //   * bw serve 空闲 5 分钟后自动 lock 并回收进程。
 const { execFile, execFileSync, spawn } = require('node:child_process');
@@ -18,6 +18,20 @@ const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const PLATFORM = process.platform;
+const IS_WIN = PLATFORM === 'win32';
+const IS_MAC = PLATFORM === 'darwin';
+const IS_LINUX = PLATFORM === 'linux';
+const SUPPORTED_PLATFORM = IS_WIN || IS_MAC || IS_LINUX;
+const CLI_NAME = IS_WIN ? 'bw.exe' : 'bw';
+const CLI_LABEL = IS_WIN ? 'bw.exe' : 'bw';
+const CLI_VERIFY_SUMMARY = IS_WIN ? '签名、发布者与版本' : IS_MAC ? 'Developer ID 签名、发布者与版本' : '原生 ELF 格式、版本与文件完整性';
+const PLATFORM_LABEL = IS_WIN ? 'Windows' : IS_MAC ? 'macOS' : IS_LINUX ? 'Linux' : '当前系统';
+const CLI_PUBLISHER_LABEL = IS_WIN ? 'Authenticode 签名与 Bitwarden 发布者' : IS_MAC ? 'Developer ID 签名与 Bitwarden 发布者' : '原生 ELF 格式、版本与文件哈希绑定（无发行者签名校验）';
+const CA_TRUST_LABEL = IS_WIN ? '当前用户根证书存储（CurrentUser\\Root）' : '插件托管 PEM（仅对插件自身生效）';
+const CREDENTIAL_PROTECTION_LABEL = IS_WIN
+  ? 'Windows 用户 DPAPI（Electron 的 safeStorage 可用时优先使用）'
+  : IS_MAC ? 'macOS 钥匙串（Electron safeStorage）' : 'Linux 桌面密钥环（Electron safeStorage，拒绝 basic_text）';
 
 const HOME = os.homedir();
 const DATA_DIR = path.join(HOME, '.utools-vault');
@@ -29,6 +43,12 @@ const SYSTEM_ROOT = process.env.SystemRoot || process.env.windir || 'C:\\Windows
 const POWERSHELL = path.join(SYSTEM_ROOT, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const CERTUTIL = path.join(SYSTEM_ROOT, 'System32', 'certutil.exe');
 const TASKKILL = path.join(SYSTEM_ROOT, 'System32', 'taskkill.exe');
+const CODESIGN = '/usr/bin/codesign';
+// 官方 Bitwarden macOS CLI 的 Apple Developer Team；代码签名要求将同时限定发行者与 Team ID。
+const BITWARDEN_TEAM = 'LTZ2PFU5D6';
+const PS = '/bin/ps';
+const LSOF = '/usr/sbin/lsof';
+const PROC = '/proc';
 
 const HOST = '127.0.0.1';
 const PORTS = [18089, 18090, 18091, 18092];
@@ -42,13 +62,16 @@ const DOWNLOAD_PAGE = 'https://github.com/bitwarden/cli/releases/latest';
 
 let session = null;
 let sessionAt = 0;
-let serve = null; // { port, child, token }
+let sessionEpoch = -1; // 已验证的会话所属的设置版本；旧会话不得跨版本复用
+let serve = null; // { port, child, token, epoch }
 let runtimePwd = ''; // 仅本次插件进程存活的主密码（绝不写盘）
 let runtimeApiKey = ''; // 仅本次插件进程存活的 API Key（绝不写盘）
 let idleTimer = null;
 let outTimer = null;
 let encryptProbe = null;
 let lastCredentialFallback = false;
+let settingsEpoch = 0; // 每次成功保存设置递增，防止异步解锁误用已变更的目标服务端
+let unlockQueue = Promise.resolve(); // 同一时刻只允许一条校验→登录→解锁链路操作 CLI
 let pendingCa = null; // { id, raw, x509, info, selectedAt }
 let autoConfigPromise = null;
 let autoConfigRun = 0;
@@ -65,11 +88,11 @@ let autoConfigStatus = {
 };
 const lockListeners = new Set();
 
-/* ---------------- 系统加密（只允许 safeStorage / Windows DPAPI） ---------------- */
+/* ---------------- 系统加密（safeStorage；仅 Windows 可回退 DPAPI） ---------------- */
 
 let safeStorage = null;
 try {
-  // uTools 跑在 Electron 里；拿不到就退到 DPAPI
+  // uTools 跑在 Electron 里；Windows 拿不到时退到 DPAPI。
   const electron = require('electron');
   if (electron && electron.safeStorage && electron.safeStorage.isEncryptionAvailable()) {
     safeStorage = electron.safeStorage;
@@ -112,11 +135,23 @@ function isEncryptedBlob(blob) {
     (blob.enc === 'safe-storage' || blob.enc === 'dpapi'));
 }
 
+// Linux 的 basic_text 用硬编码口令伪装加密，不能用来保存密码库主密码。
+// 只接受 Electron 明确支持的桌面密钥环；旧 Electron 或无法确认后端时只保留会话内存凭据。
+const LINUX_KEYRING_BACKENDS = new Set(['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6']);
+function safeStorageUsable() {
+  if (!safeStorage || !SUPPORTED_PLATFORM) return false;
+  if (!IS_LINUX) return true;
+  try {
+    if (typeof safeStorage.getSelectedStorageBackend !== 'function') return false;
+    return LINUX_KEYRING_BACKENDS.has(String(safeStorage.getSelectedStorageBackend() || '').toLowerCase());
+  } catch (_) { return false; }
+}
+
 // 返回 { enc, data } | null；加密不可用时绝不退化为明文
 function seal(text) {
   const value = String(text == null ? '' : text);
   if (!value) return null;
-  if (safeStorage) {
+  if (safeStorageUsable()) {
     try {
       return { enc: 'safe-storage', data: safeStorage.encryptString(value).toString('base64') };
     } catch (_) {}
@@ -129,7 +164,7 @@ function seal(text) {
 function unseal(blob) {
   if (!isEncryptedBlob(blob)) return '';
   try {
-    if (blob.enc === 'safe-storage' && safeStorage) {
+    if (blob.enc === 'safe-storage' && safeStorageUsable()) {
       return safeStorage.decryptString(Buffer.from(blob.data, 'base64'));
     }
     if (blob.enc === 'dpapi') return dpapi(String(blob.data), false);
@@ -139,6 +174,7 @@ function unseal(blob) {
 
 function canEncrypt() {
   if (encryptProbe !== null) return encryptProbe;
+  if (!SUPPORTED_PLATFORM || (IS_LINUX && !safeStorageUsable())) { encryptProbe = false; return false; }
   const sample = 'utools-vault-encryption-probe-' + process.pid;
   const blob = seal(sample);
   encryptProbe = !!(blob && unseal(blob) === sample);
@@ -217,7 +253,10 @@ function readSettings() {
   for (const key of ['master', 'apiKey']) {
     const raw = oldSecret ? oldSecret[key] : undefined;
     if (isEncryptedBlob(raw)) {
-      secret[key] = raw;
+      // 旧版 Windows DPAPI 密文迁移到 macOS / Linux 后无法解开；Linux 未能确认真实密钥环时，
+      // 也不能把旧版 basic_text 密文继续当成可用的加密存储。只在读取时清除这些不适用密文。
+      if ((raw.enc === 'dpapi' && !IS_WIN) || (IS_LINUX && !safeStorageUsable())) dirty = true;
+      else secret[key] = raw;
     } else if (raw !== undefined) {
       dirty = true;
       if (raw && typeof raw === 'object' && typeof raw.data === 'string' && raw.data) {
@@ -304,6 +343,7 @@ function stopServe() {
   serve = null;
   session = null;
   sessionAt = 0;
+  sessionEpoch = -1;
 }
 
 function clearRuntimeSecrets() {
@@ -346,7 +386,7 @@ function saveSettingsInternal(patch, opts) {
   if (Object.prototype.hasOwnProperty.call(p, 'rememberPassword')) next.rememberPassword = !!p.rememberPassword;
   if (options.allowCli && Object.prototype.hasOwnProperty.call(p, 'cliPath')) {
     const bin = String(p.cliPath || '');
-    if (bin && !/\.exe$/i.test(bin)) throw new Error('Bitwarden CLI 只接受 bw.exe');
+    if (bin && !isCliStorageShape(bin)) throw new Error('Bitwarden CLI 只接受本机原生可执行文件：' + CLI_LABEL);
     next.cliPath = bin;
     next.cliHash = /^[a-f0-9]{64}$/i.test(String(p.cliHash || '')) ? String(p.cliHash).toLowerCase() : '';
   }
@@ -412,6 +452,8 @@ function saveSettingsInternal(patch, opts) {
   if (Object.keys(secret).length) next.secret = secret;
   else delete next.secret;
   writeSettingsFile(next);
+  settingsEpoch += 1;
+  writeRuntime({ lastServer: '', lastUnlock: 0 });
   stopServe();
   return next;
 }
@@ -705,34 +747,77 @@ function exists(p) {
   try { return !!p && fs.statSync(p).isFile(); } catch (_) { return false; }
 }
 
+// 已绑定路径的存储形状；原生格式、发行者（如平台支持）与完整性还须在选定/执行前核验。
+// POSIX 上允许用户重命名官方原生二进制；自动发现仍只检查常见安装位置的 bw。
+function isCliStorageShape(p) {
+  const raw = String(p || '');
+  if (!raw || /[\x00-\x1f]/.test(raw) || !path.isAbsolute(raw)) return false;
+  return IS_WIN ? /\.exe$/i.test(raw) : true;
+}
+
+// 只读取文件头，不在判断阶段执行目标程序。Linux 和 macOS 拒绝裸脚本和解释器包装器。
+function nativeCliFormat(file) {
+  if (IS_WIN) return /\.exe$/i.test(String(file || '')) ? '便携式可执行文件（PE）' : '';
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const head = Buffer.alloc(4);
+    if (fs.readSync(fd, head, 0, 4, 0) !== 4) return '';
+    if (IS_LINUX) {
+      const elf = head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46;
+      return elf ? 'ELF 原生可执行文件' : '';
+    }
+    if (IS_MAC) {
+      const be = head.readUInt32BE(0);
+      const le = head.readUInt32LE(0);
+      const mach = [0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcafebabf];
+      return mach.includes(be) || mach.includes(le) ? 'Mach-O 原生可执行文件' : '';
+    }
+    return '';
+  } catch (_) { return ''; }
+  finally { if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} } }
+}
+
 function pushLocalPath(list, seen, value, requireBwName) {
   const raw = typeof value === 'string' ? value.trim().replace(/^"+|"+$/g, '') : '';
-  if (!raw || !path.isAbsolute(raw)) return;
-  if (!/\.exe$/i.test(raw)) return;
-  if (requireBwName && path.basename(raw).toLowerCase() !== 'bw.exe') return;
-  const key = raw.toLowerCase();
+  if (!isCliStorageShape(raw)) return;
+  if (requireBwName && path.basename(raw) !== CLI_NAME) return;
+  const key = IS_WIN ? normExe(raw) : path.resolve(raw);
   if (seen.has(key)) return;
   seen.add(key);
   list.push(raw);
 }
 
-// 本机自动探测只产生“候选路径”；在执行前仍逐一验 Authenticode、发行者、版本并绑定 SHA-256。
+// 自动探测只产生候选，不自动信任；执行 --version 之前必须逐个通过 verifyCliBinary。
+// Linux 没有统一的厂家代码签名，且受审核限制：不扫描 PATH 中未绑定的程序，由用户手动选定原生 bw 后绑定。
+// macOS 也只检查常见安装目录及手动选定的路径，核验官方 Developer ID 与运行时保护后再执行。
 function localCliCandidates(s) {
   const out = [];
   const seen = new Set();
+  // 已核实摘要的绑定由 detectCli 单独处理。Linux 不因文件被改写就自动重验并重新绑定；
+  // 能在 Linux 使用的只有用户通过原生选框重新确认的二进制。
+  if (IS_LINUX) return out;
   pushLocalPath(out, seen, s && s.cliPath, false);
   const env = process.env || {};
-  const local = path.join(HOME, 'AppData', 'Local');
-  [
-    path.join(HOME, '.utools-vault', 'bin', 'bw.exe'),
-    path.join(local, 'Bitwarden CLI', 'bw.exe'),
-    path.join(local, 'Programs', 'Bitwarden CLI', 'bw.exe'),
-    path.join(env.ProgramFiles || 'C:\\Program Files', 'Bitwarden CLI', 'bw.exe'),
-    path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Bitwarden CLI', 'bw.exe'),
-  ].forEach((p) => pushLocalPath(out, seen, p, true));
+  const dirs = IS_WIN
+    ? [
+        path.join(HOME, '.utools-vault', 'bin'),
+        path.join(HOME, 'AppData', 'Local', 'Bitwarden CLI'),
+        path.join(HOME, 'AppData', 'Local', 'Programs', 'Bitwarden CLI'),
+        path.join(env.ProgramFiles || 'C:\\Program Files', 'Bitwarden CLI'),
+        path.join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Bitwarden CLI'),
+      ]
+    : [
+        path.join(HOME, '.utools-vault', 'bin'),
+        '/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin',
+        path.join(HOME, '.local', 'bin'),
+      ];
+  dirs.forEach((dir) => pushLocalPath(out, seen, path.join(dir, CLI_NAME), true));
   const pathValue = env.PATH || env.Path || '';
-  String(pathValue).split(path.delimiter).forEach((dir) => {
-    pushLocalPath(out, seen, path.isAbsolute(dir || '') ? path.join(dir, 'bw.exe') : '', true);
+  String(pathValue).split(IS_WIN ? ';' : ':').forEach((dir) => {
+    // 空项、相对目录不作为可执行候选，避免把当前目录误当成可信安装位置。
+    if (!dir || !path.isAbsolute(dir)) return;
+    pushLocalPath(out, seen, path.join(dir, CLI_NAME), true);
   });
   return out;
 }
@@ -740,10 +825,10 @@ function localCliCandidates(s) {
 function detectCli() {
   const s = readSettings();
   let selected = '';
-  if (/\.exe$/i.test(s.cliPath || '') && /^[a-f0-9]{64}$/i.test(s.cliHash || '') && exists(s.cliPath)) {
+  if (isCliStorageShape(s.cliPath) && /^[a-f0-9]{64}$/i.test(s.cliHash || '') && exists(s.cliPath)) {
     try {
       const real = fs.realpathSync(s.cliPath);
-      if (/\.exe$/i.test(real) && fileSha256Sync(real) === s.cliHash.toLowerCase()) selected = real;
+      if (isCliStorageShape(real) && nativeCliFormat(real) && fileSha256Sync(real) === s.cliHash.toLowerCase()) selected = real;
     } catch (_) {}
   }
   const hints = [];
@@ -752,7 +837,7 @@ function detectCli() {
     try {
       if (!exists(p)) continue;
       const real = fs.realpathSync(p);
-      const key = real.toLowerCase();
+      const key = IS_WIN ? normExe(real) : path.resolve(real);
       if (seen.has(key)) continue;
       seen.add(key);
       hints.push(real);
@@ -812,7 +897,7 @@ async function autoDetectCli(runId) {
     if (alive()) {
       const old = readSettings();
       updateAutoCli({
-        status: 'already', stage: 'done', message: '已检测到通过哈希绑定的 bw.exe，无需重新扫描',
+        status: 'already', stage: 'done', message: '已检测到通过哈希绑定的 ' + CLI_LABEL + '，无需重新扫描',
         candidate: cur.path, index: 0, total: 0, path: cur.path,
         version: '', signer: '', sha256: old.cliHash || '', error: '',
       });
@@ -839,7 +924,7 @@ async function autoDetectCli(runId) {
       if (!exists(candidate)) continue;
       real = fs.realpathSync(candidate);
     } catch (_) { continue; }
-    const key = real.toLowerCase();
+    const key = IS_WIN ? normExe(real) : path.resolve(real);
     if (tried.has(key)) continue;
     tried.add(key);
     updateAutoCli({
@@ -862,7 +947,7 @@ async function autoDetectCli(runId) {
     if (alive()) updateAutoCli({
       status: 'success', stage: 'done', candidate: verified.path, path: verified.path,
       version: verified.version, signer: verified.subject, sha256: verified.sha256, error: '',
-      message: '已自动识别并校验 bw ' + verified.version + '，已绑定路径与文件 SHA-256',
+      message: '已自动识别并校验 ' + CLI_LABEL + ' ' + verified.version + '，已绑定路径与文件 SHA-256',
     });
     return {
       ok: true,
@@ -873,7 +958,9 @@ async function autoDetectCli(runId) {
       sha256: verified.sha256,
     };
   }
-  const message = firstFailure || '未检测到本机可用的 bw.exe';
+  const message = firstFailure || (IS_LINUX
+    ? '未发现已绑定的原生 bw。请点击「选择 CLI 文件…」手动选择官方 Linux ELF 可执行文件；首次运行后绑定其 SHA-256。'
+    : '未检测到本机可用的 ' + CLI_LABEL);
   if (alive()) updateAutoCli({
     status: 'failure', stage: 'failed', index: candidates.length, total: candidates.length,
     error: message, message: '自动识别失败：' + message,
@@ -883,7 +970,7 @@ async function autoDetectCli(runId) {
 
 function cliPath() {
   const p = detectCli().path;
-  if (!p) throw new Error('还没有选定可用的 Bitwarden CLI（bw.exe）。请到「设置」里用原生选择框选定 bw.exe。');
+  if (!p) throw new Error('还没有选定可用的 Bitwarden CLI（' + CLI_LABEL + '）。请到「设置」里用原生选择框选定 ' + CLI_LABEL + '，并保留已绑定的文件。');
   return p;
 }
 
@@ -916,15 +1003,11 @@ function runFile(bin, args, options) {
   });
 }
 
-const cliHashCache = new Map();
 function fileSha256Sync(file) {
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('不是文件');
-  const key = path.resolve(file).toLowerCase() + '|' + st.size + '|' + st.mtimeMs;
-  if (cliHashCache.has(key)) return cliHashCache.get(key);
-  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-  cliHashCache.set(key, hash);
-  return hash;
+  // 绑定值不能按 mtime/size 缓存：同一大小的原地改写可以保持这些元数据不变。
+  return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
 async function verifyCliBinary(input, onStage) {
@@ -934,44 +1017,70 @@ async function verifyCliBinary(input, onStage) {
   };
   let real = '';
   try {
-    if (typeof input !== 'string' || !path.isAbsolute(input)) return { ok: false, message: '请选择一个绝对路径下的 bw.exe' };
-    if (!/\.exe$/i.test(input)) return { ok: false, message: '只接受 .exe，拒绝 .cmd/.bat/.ps1 等转发脚本' };
+    if (!SUPPORTED_PLATFORM) return { ok: false, message: '当前平台不受支持，仅支持 Windows、macOS 与 Linux' };
+    if (!isCliStorageShape(input)) return { ok: false, message: '请通过原生文件对话框选择绝对路径下的本地 ' + CLI_LABEL + '；不接受转发脚本' };
     const st = fs.statSync(input);
     if (!st.isFile()) return { ok: false, message: '所选路径不是文件' };
     real = fs.realpathSync(input);
-    if (!/\.exe$/i.test(real)) return { ok: false, message: '重解析后的目标不是 .exe' };
+    if (!isCliStorageShape(real)) return { ok: false, message: '重解析后的目标不是有效的原生 CLI 路径' };
+    if (!nativeCliFormat(real)) return { ok: false, message: '所选文件不是当前平台的原生可执行文件（仅接受 ' + CLI_LABEL + '，拒绝脚本或解释器包装器）' };
+    if (!IS_WIN) fs.accessSync(real, fs.constants.X_OK);
   } catch (_) {
     return { ok: false, message: '所选文件不存在或无法读取' };
   }
-
-  // 先验 Windows Authenticode 与发行者，再执行任何代码；未验过不跑 --version。
+  // 先验发行者（平台支持时），再执行 --version；POSIX 的 CLI 文件直接以固定参数启动，不经过 shell。
   try {
-    stage('signature', '正在核验 Authenticode 签名与发布者（Bitwarden Inc.）');
-    const ps = [
-      "$ErrorActionPreference='Stop'",
-      '$s=Get-AuthenticodeSignature -LiteralPath $env:BW_VERIFY_BIN',
-      "if($null -eq $s -or $null -eq $s.SignerCertificate){throw 'no signer'}",
-      '$o=[ordered]@{ status=[string]$s.Status; subject=[string]$s.SignerCertificate.Subject }',
-      '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
-    ].join('; ');
-    const sigOut = await runFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      env: powershellEnv({ BW_VERIFY_BIN: real }),
-      timeout: 20000,
-    });
-    const sig = JSON.parse(String(sigOut.stdout || '').trim());
-    if (!sig || sig.status !== 'Valid') return { ok: false, message: 'bw.exe 的 Authenticode 签名无效或不受当前系统信任' };
-    const subject = String(sig.subject || '');
-    if (!/CN\s*=\s*"?Bitwarden,?\s+Inc\.?"?(?:\s*,|\s*$)/i.test(subject)) {
-      return { ok: false, message: 'bw.exe 的签名发行者不是 Bitwarden Inc.：' + subject.slice(0, 120) };
+    let subject = '';
+    let publisherVerified = false;
+    if (IS_WIN) {
+      stage('signature', '正在核验 Authenticode 签名与发布者（Bitwarden Inc.）');
+      const ps = [
+        "$ErrorActionPreference='Stop'",
+        '$s=Get-AuthenticodeSignature -LiteralPath $env:BW_VERIFY_BIN',
+        "if($null -eq $s -or $null -eq $s.SignerCertificate){throw 'no signer'}",
+        '$o=[ordered]@{ status=[string]$s.Status; subject=[string]$s.SignerCertificate.Subject }',
+        '[Console]::Out.Write(($o|ConvertTo-Json -Compress))',
+      ].join('; ');
+      const sigOut = await runFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', ps], {
+        env: powershellEnv({ BW_VERIFY_BIN: real }),
+        timeout: 20000,
+      });
+      const sig = JSON.parse(String(sigOut.stdout || '').trim());
+      if (!sig || sig.status !== 'Valid') return { ok: false, message: CLI_LABEL + ' 的 Authenticode 签名无效或不受当前系统信任' };
+      subject = String(sig.subject || '');
+      if (!/CN\s*=\s*"?Bitwarden,?\s+Inc\.?"?(?:\s*,|\s*$)/i.test(subject)) {
+        return { ok: false, message: CLI_LABEL + ' 的签名发行者不是 Bitwarden Inc.：' + subject.slice(0, 120) };
+      }
+      publisherVerified = true;
+    } else if (IS_MAC) {
+      stage('signature', '正在核验 macOS Developer ID 签名与 Bitwarden 发行者');
+      // 仅接受 Bitwarden 这项明确的发行者要求；不联网公证，不按任意有效 Apple 签名放行。
+      // --verify 的退出码表示签名与要求实际通过；--display 仅核对身份与 Hardened Runtime。
+      const requirement = 'identifier "bw" and anchor apple generic and certificate leaf[subject.OU] = "' + BITWARDEN_TEAM + '" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.CN] = "Developer ID Application: Bitwarden Inc. (' + BITWARDEN_TEAM + ')"';
+      await runFile(CODESIGN, ['--verify', '--strict', '--verbose=4', '--test-requirement=' + requirement, real], { timeout: 15000, maxBuffer: 64 * 1024 });
+      const display = await runFile(CODESIGN, ['--display', '--verbose=4', real], { timeout: 15000, maxBuffer: 64 * 1024 });
+      const details = String(display.stderr || '') + '\n' + String(display.stdout || '');
+      const authority = /^Authority=([^\r\n]+)$/m.exec(details);
+      const codeDir = /^CodeDirectory .*flags=([^\r\n]+)$/m.exec(details);
+      const official = 'Developer ID Application: Bitwarden Inc. (' + BITWARDEN_TEAM + ')';
+      if (!details || !authority || authority[1].trim() !== official) {
+        return { ok: false, message: 'macOS CLI 的发行者不是官方 Bitwarden Developer ID Application 签名' };
+      }
+      if (!codeDir || !/\bruntime\b/.test(codeDir[1])) return { ok: false, message: 'macOS CLI 的 Developer ID 签名未启用 Hardened Runtime' };
+      subject = official;
+      publisherVerified = true;
+    } else if (IS_LINUX) {
+    } else {
+      return { ok: false, message: '当前平台不受支持，仅支持 Windows、macOS 与 Linux' };
     }
-    stage('version', '签名与发布者有效，正在运行 --version 检查版本');
+    stage('version', '正在运行 --version 检查版本');
     const verOut = await runFile(real, ['--version'], { timeout: 15000 });
     const version = String(verOut.stdout || '').trim();
-    if (!/^\d+\.\d+\.\d+/.test(version)) return { ok: false, message: 'bw.exe --version 返回异常：' + version.slice(0, 120) };
+    if (!/^\d+\.\d+\.\d+/.test(version)) return { ok: false, message: CLI_LABEL + ' --version 返回异常：' + version.slice(0, 120) };
     const sha256 = fileSha256Sync(real);
-    return { ok: true, path: real, version, subject, sha256 };
+    return { ok: true, path: real, version, subject, sha256, publisherVerified };
   } catch (e) {
-    return { ok: false, message: '无法验证 bw.exe 的签名或版本：' + (e && e.message || e) };
+    return { ok: false, message: '无法验证 ' + CLI_LABEL + ' 的' + (IS_LINUX ? '原生格式或版本' : '签名或版本') + '：' + (e && e.message || e) };
   }
 }
 
@@ -979,7 +1088,7 @@ async function verifyCliBinary(input, onStage) {
 function cli(args, extraEnv) {
   return new Promise((resolve, reject) => {
     const bin = cliPath();
-    if (!/\.exe$/i.test(bin)) return reject(new Error('拒绝执行非 .exe 的 CLI 路径'));
+    if (!isCliStorageShape(bin) || !nativeCliFormat(bin)) return reject(new Error('拒绝执行非当前平台原生格式或未绑定的 CLI 路径'));
     execFile(
       bin,
       args,
@@ -1024,31 +1133,155 @@ async function lockNow() {
   return { ok: true };
 }
 
-async function unlock(force) {
-  if (!force && session && Date.now() - sessionAt < 10 * 3600 * 1000) {
+// 仅用于比较地址字符串：与保存设置的口径一致（不改变路径大小写或查询内容），不用于发起请求。
+function canonicalServerUrl(raw) {
+  const value = String(raw == null ? '' : raw).trim();
+  if (!value) return '';
+  try {
+    const u = new URL(value);
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || u.search || u.hash) return '';
+    return u.href.replace(/\/+$/, '');
+  } catch (_) {
+    return '';
+  }
+}
+
+function serverVerifyError(message, cause) {
+  const e = new Error(message);
+  e.code = 'SERVER_VERIFY_FAILED';
+  e.nonRetryable = true;
+  if (cause) e.cause = cause;
+  return e;
+}
+
+function reasonText(e) {
+  const text = String((e && e.message) || e || '未知错误').replace(/\s+/g, ' ').trim();
+  return text.length > 300 ? text.slice(0, 300) + '…' : text;
+}
+
+// epoch 可限定为某次操作：设置已变更后，迟到的旧操作不能清除新连接刚写入的证明。
+function clearServerProof(epoch) {
+  if (epoch !== undefined && epoch !== settingsEpoch) return;
+  writeRuntime({ lastServer: '', lastUnlock: 0 });
+}
+
+// 保存设置会让此前捕获的 epoch 失效；旧操作不得继续登录、启动服务或返回数据。
+function assertSettingsCurrent(epoch) {
+  if (epoch !== settingsEpoch) {
+    throw serverVerifyError('连接设置已变更，本次操作已中止。请重新连接并核实服务端地址。');
+  }
+}
+
+// 只读取 CLI 当前配置，不写文件、不登录。输出不是唯一一条有效地址时按“无法确认”处理。
+async function readCliServer() {
+  try {
+    const out = String((await cli(['config', 'server'])) || '').replace(/^\uFEFF/, '').trim();
+    const lines = out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    if (lines.length !== 1) return { ok: false, error: 'CLI 没有返回唯一的服务端地址' };
+    const actual = canonicalServerUrl(lines[0]);
+    return actual ? { ok: true, value: actual } : { ok: false, error: 'CLI 返回的服务端地址为空或格式异常' };
+  } catch (e) {
+    return { ok: false, error: reasonText(e) };
+  }
+}
+
+// 切换与核实均不使用密码或会话。任何失败都抛不可重试错误；调用方不得继续登录或解锁。
+async function ensureCliServer(target, epoch) {
+  const want = canonicalServerUrl(target);
+  if (!want) {
+    throw serverVerifyError('无法确认 Bitwarden CLI 服务端：插件中选择的服务端地址无效。已中止登录与解锁。');
+  }
+  const before = await readCliServer();
+  if (before.ok && before.value === want) return want;
+
+  // 切换前先清掉旧的地址记录；后续只有完整核实并解锁成功才写入新记录。
+  clearServerProof(epoch);
+  try {
+    await cli(['config', 'server', target]);
+  } catch (e) {
+    clearServerProof(epoch);
+    throw serverVerifyError(
+      '切换 Bitwarden CLI 服务端失败：' + reasonText(e) +
+      '。已中止登录与解锁，不会在旧服务端上继续操作；请核实 CLI 登录状态（必要时在旧服务端执行 bw logout）、网络或证书后重试。', e
+    );
+  }
+
+  const after = await readCliServer();
+  if (!after.ok) {
+    clearServerProof(epoch);
+    throw serverVerifyError(
+      '无法核实 Bitwarden CLI 的实际服务端：' + after.error +
+      '。已中止登录与解锁，不会读取或写入任何密码库。', after.error
+    );
+  }
+  if (after.value !== want) {
+    clearServerProof(epoch);
+    throw serverVerifyError(
+      'Bitwarden CLI 服务端校验不一致：选择的是 ' + want + '，CLI 实际仍为 ' + after.value +
+      '。已中止登录与解锁，不会记录新地址，也不会访问旧密码库。', null
+    );
+  }
+  return after.value;
+}
+
+// force 跳过内存会话复用；epoch 在调用时捕获，排队期间保存设置会让旧请求直接中止。
+function unlock(force, expectedEpoch) {
+  const epoch = expectedEpoch === undefined ? settingsEpoch : expectedEpoch;
+  const run = unlockQueue.catch(() => {}).then(() => {
+    assertSettingsCurrent(epoch);
+    return unlockOnce(!!force, epoch);
+  });
+  unlockQueue = run.catch(() => {});
+  return run;
+}
+
+async function unlockOnce(force, epoch) {
+  if (!force && session && sessionEpoch === epoch && Date.now() - sessionAt < 10 * 3600 * 1000) {
     armIdle();
     return session;
   }
+  // 每次真实解锁都从空会话开始；核实失败时旧会话也绝不能被后续调用沿用。
+  stopServe();
+  clearServerProof(epoch);
   const s = readSettings();
+  const target = canonicalServerUrl(s.serverUrl);
+  if (!target) throw new Error('还没有配置有效的服务端地址，请先在「设置」里填写。');
   const pwd = masterPassword();
   if (!pwd) throw new Error('还没有配置主密码，请先在「设置」里填写。');
 
-  if (s.serverUrl) {
-    const rt = readRuntime();
-    if (rt.lastServer !== s.serverUrl) {
-      try {
-        await cli(['config', 'server', s.serverUrl]);
-        writeRuntime({ lastServer: s.serverUrl });
-      } catch (_) {}
-    }
-  }
-  const doUnlock = async () =>
-    (await cli(['unlock', '--passwordenv', 'BW_PASSWORD', '--raw'], { BW_PASSWORD: pwd })).trim();
+  const stillCurrent = () => {
+    assertSettingsCurrent(epoch);
+  };
 
+  // 先核实实际地址，再登录、解锁；运行记录只是结果，绝不用来跳过核实。
+  const verified = await ensureCliServer(target, epoch);
+  stillCurrent();
+
+  // 登录/再次解锁前重新读回 CLI 的实际地址，避免等待期间外部改动让凭据发往别处。
+  const requireSameServer = async (phase) => {
+    stillCurrent();
+    const seen = await readCliServer();
+    if (!seen.ok || seen.value !== verified) {
+      clearServerProof(epoch);
+      throw serverVerifyError(
+        phase + '前复核 Bitwarden CLI 实际服务端失败：' +
+        (seen.ok ? '当前为 ' + seen.value + '，不是 ' + verified : seen.error) +
+        '。已中止登录与解锁，不会开放密码库读写。', null
+      );
+    }
+    stillCurrent();
+  };
+
+  const doUnlock = async () =>
+    String(await cli(['unlock', '--passwordenv', 'BW_PASSWORD', '--raw'], { BW_PASSWORD: pwd })).trim();
+
+  let token = '';
   try {
-    session = await doUnlock();
-  } catch (e) {
-    if (/not logged in/i.test(e.message)) {
+    try {
+      token = await doUnlock();
+    } catch (e) {
+      if (!/not logged in/i.test((e && e.message) || '')) throw e;
+      await requireSameServer('登录');
       const key = apiKey();
       if (s.email && key) {
         await cli(['login', '--apikey'], { BW_CLIENTID: s.clientId || '', BW_CLIENTSECRET: key });
@@ -1058,12 +1291,33 @@ async function unlock(force) {
       } else {
         throw new Error('未登录 Bitwarden CLI，且没有可用的登录凭据。');
       }
-      session = await doUnlock();
-    } else throw e;
+      await requireSameServer('登录后解锁');
+      token = await doUnlock();
+    }
+  } catch (e) {
+    // 即使登录/解锁以普通 CLI 错误失败，保存设置后的旧调用也必须报告本次变更并中止。
+    stillCurrent();
+    throw e;
   }
-  if (!session) throw new Error('解锁返回空会话');
+  stillCurrent();
+  if (!token) throw new Error('解锁返回空会话');
+  // 解锁完成到交给本地服务之间再核对一次，防止等待期间外部改动 CLI 服务端配置。
+  const finalCheck = await readCliServer();
+  stillCurrent();
+  if (!finalCheck.ok || finalCheck.value !== verified) {
+    // 只丢弃本次仍有效的会话；已切换到新设置的调用由新操作自行管理，不能被迟到结果误停。
+    if (epoch === settingsEpoch) stopServe();
+    clearServerProof(epoch);
+    throw serverVerifyError(
+      '解锁后复核 Bitwarden CLI 实际服务端失败：' + (finalCheck.ok ? '当前为 ' + finalCheck.value + '，不是 ' + verified : finalCheck.error) +
+      '。已丢弃本次会话，不会开放密码库读写。', null
+    );
+  }
+  stillCurrent();
+  session = token;
   sessionAt = Date.now();
-  writeRuntime({ lastServer: s.serverUrl, lastUnlock: sessionAt });
+  sessionEpoch = epoch;
+  writeRuntime({ lastServer: verified, lastUnlock: sessionAt });
   armIdle();
   return session;
 }
@@ -1114,18 +1368,126 @@ function tcpBusy(port, ms) {
 }
 
 function killTree(child) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid || child.bwExited) return;
+  if (!IS_WIN) {
+    // POSIX 服务由 Node 以 detached 启动，成为独立会话及进程组领队（PGID = PID）。
+    // bwPGID 仅由 spawnServe 在刚创建子进程时标记；先按组回收，再直接终止 handle。
+    if (Number.isSafeInteger(child.bwPGID) && child.bwPGID === child.pid) signalOwnedGroupPGID(child.pid);
+    try { child.kill('SIGKILL'); } catch (_) {}
+    return;
+  }
   try { child.kill(); } catch (_) {}
   try { spawn(TASKKILL, ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (_) {}
 }
 
 function normExe(p) {
-  try { return path.resolve(String(p || '').replace(/^\\\\\?\\/, '')).toLowerCase(); } catch (_) { return ''; }
+  try {
+    // 仅 Windows 路径不区分大小写；POSIX 上保留真实目录名大小写，避免把不同文件当成同一个。
+    const raw = String(p || '');
+    if (!IS_WIN) return path.resolve(raw);
+    const lower = path.resolve(raw).toLowerCase();
+    try { return fs.realpathSync.native(lower).toLowerCase(); } catch (_) { return lower; }
+  } catch (_) { return ''; }
+}
+
+// Linux /proc 的 TCP 表按主机字节序显示 IPv4；只接受回环或通配监听的 LISTEN inode。
+function parseProcTcpListeners(table, port, v6) {
+  const inodes = new Set();
+  for (const line of String(table || '').split(/\r?\n/).slice(1)) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 10 || f[3] !== '0A' || !/^[0-9A-Fa-f]+:[0-9A-Fa-f]+$/.test(f[1])) continue;
+    const pair = f[1].split(':');
+    if (parseInt(pair[1], 16) !== port) continue;
+    const ip = pair[0].toLowerCase();
+    if (v6) {
+      // ::1 通常为 00000000000000000000000001000000；允许通配 ::；IPv4 映射仅 127.*。
+      const mapped = /^0000000000000000ffff0000([0-9a-f]{8})$/.exec(ip);
+      const isV4Loopback = mapped && mapped[1].slice(6) === '7f';
+      if (ip !== '00000000000000000000000000000000' && ip !== '00000000000000000000000001000000' && ip !== '00000000000000000000000000000001' && !isV4Loopback) continue;
+    } else if (ip !== '0100007f' && ip !== '00000000') continue;
+    inodes.add(f[9]);
+  }
+  return inodes;
 }
 
 function inspectOwnedProcess(pid, port) {
   return new Promise((resolve) => {
-    if (process.platform !== 'win32') return resolve(null);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || !Number.isInteger(port) || port <= 0) return resolve(null);
+    if (IS_LINUX) {
+      try {
+        // /proc 属于当前进程所在 PID 命名空间；无法证明进程组领队属于受检 PID 时不清理。
+        const proc = PROC + '/' + pid;
+        const exe = fs.readlinkSync(proc + '/exe').replace(/ \(deleted\)$/, '');
+        const argv = fs.readFileSync(proc + '/cmdline');
+        if (!argv.length || argv[argv.length - 1] !== 0 || argv.length > 131072) return resolve(null);
+        const cmd = argv.subarray(0, -1).toString('utf8').split('\0').join(' ');
+        const stat = fs.readFileSync(proc + '/stat', 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+        const pgrp = Number(fields[2]);
+        const startTicks = Number(fields[19]);
+        const sysStat = fs.readFileSync(PROC + '/stat', 'utf8');
+        const boot = /^btime\s+([0-9]+)$/m.exec(sysStat);
+        if (!boot || !Number.isSafeInteger(startTicks) || startTicks < 0 || pgrp !== pid) return resolve(null);
+        const startMs = Math.round((Number(boot[1]) + startTicks / 100) * 1000);
+        const tcp = fs.readFileSync(PROC + '/net/tcp', 'utf8');
+        let tcp6 = '';
+        try { tcp6 = fs.readFileSync(PROC + '/net/tcp6', 'utf8'); } catch (_) {}
+        const inodes = new Set([...parseProcTcpListeners(tcp, port, false), ...parseProcTcpListeners(tcp6, port, true)]);
+        let listening = false;
+        for (const fd of fs.readdirSync(proc + '/fd')) {
+          try {
+            const link = /^socket:\[([0-9]+)\]$/.exec(fs.readlinkSync(proc + '/fd/' + fd));
+            if (link && inodes.has(link[1])) { listening = true; break; }
+          } catch (_) {}
+        }
+        return resolve({ pid, exe, cmd, startMs, listening, pgrp });
+      } catch (_) { return resolve(null); }
+    }
+    if (IS_MAC) {
+      // macOS 用 ps 的 PGID、已运行秒数与命令确认进程身份，用 lsof 查该 PID 实际持有的监听端点。
+      // 不从无时区的 lstart 文本猜日期；etime 是经过秒数，startedAt 只作 ±15 秒的归属校验。
+      // comm 与 args 分两次读取：comm 可能包含带空格的路径，不能按空白把它和 args 拼在一起切分。
+      const observedAt = Date.now();
+      const oneLine = (text) => {
+        const rows = String(text || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        return rows.length === 1 ? rows[0] : '';
+      };
+      runFile(PS, ['-ww', '-o', 'pid=,pgid=,etime=,stat=,comm=', '-p', String(pid)], { timeout: 5000, maxBuffer: 256 * 1024 })
+        .then(async (psOut) => {
+          const line = oneLine(psOut.stdout);
+          const first = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[-:]\d+){1,3})\s+(\S+)\s+(.+)$/.exec(line);
+          if (!first || Number(first[1]) !== pid || Number(first[2]) !== pid) return null;
+          if (first[4].startsWith('Z')) return null;
+          const elapsed = first[3].split(/[-:]/).map(Number);
+          if (!elapsed.length || elapsed.some((n) => !Number.isFinite(n) || n < 0)) return null;
+          let elapsedSec = 0;
+          if (first[3].includes('-')) {
+            if (elapsed.length !== 4 || !elapsed.slice(1, 3).every((n) => n < 60)) return null;
+            elapsedSec = elapsed[0] * 86400 + elapsed[1] * 3600 + elapsed[2] * 60 + elapsed[3];
+          } else if (elapsed.length === 3 && elapsed[1] < 60 && elapsed[2] < 60) {
+            elapsedSec = elapsed[0] * 3600 + elapsed[1] * 60 + elapsed[2];
+          } else if (elapsed.length === 2 && elapsed[1] < 60) {
+            elapsedSec = elapsed[0] * 60 + elapsed[1];
+          } else return null;
+          const exe = first[5].trim();
+          if (!exe.startsWith('/')) return null;
+          const argsOut = await runFile(PS, ['-ww', '-o', 'args=', '-p', String(pid)], { timeout: 5000, maxBuffer: 256 * 1024 });
+          const cmd = oneLine(argsOut.stdout);
+          if (!cmd) return null;
+          const lsofOut = await runFile(LSOF, ['-nP', '-a', '-p', String(pid), '-iTCP:' + port, '-sTCP:LISTEN', '-Fn'], { timeout: 5000, maxBuffer: 512 * 1024 });
+          for (const row of String(lsofOut.stdout || '').split(/\r?\n/)) {
+            if (!row.startsWith('n') || !row.endsWith(':' + port)) continue;
+            const host = row.slice(1, -(String(port).length + 1));
+            if (host === '127.0.0.1' || host === '[*]' || host === '*') {
+              return { pid, exe, cmd, startMs: observedAt - elapsedSec * 1000, listening: true, pgrp: Number(first[2]) };
+            }
+          }
+          return null;
+        })
+        .then((found) => resolve(found), () => resolve(null));
+      return;
+    }
+    if (!IS_WIN) return resolve(null);
     const ps = [
       "$ErrorActionPreference='Stop'",
       '$checkPid=[int]$env:BW_CHECK_PID',
@@ -1161,8 +1523,7 @@ async function killStaleServe(rt) {
     const selected = detectCli().path;
     if (!selected || normExe(rt.exe) !== normExe(selected)) return;
     if (!(await tcpBusy(port))) return;
-    // runtime.json 只是线索：必须同时核对 PID 对应的真实可执行文件、命令行端口/主机、
-    // 进程创建时间与端口占用者，全部吻合才可能清理旧 bw serve 进程树。
+    // runtime.json 只是线索：核对真实可执行文件、命令行、启动时间与监听者后才清理。
     const info = await inspectOwnedProcess(pid, port);
     if (!info || Number(info.pid) !== pid || !info.listening) return;
     if (!info.exe || normExe(info.exe) !== normExe(selected)) return;
@@ -1171,17 +1532,26 @@ async function killStaleServe(rt) {
     if (!/(?:^|\s)serve(?:\s|$)/i.test(cmd)) return;
     if (!new RegExp('--port\\s+"?' + port + '(?=\\s|"|$)', 'i').test(cmd)) return;
     if (!/--host(?:name)?\s+"?127\.0\.0\.1(?=\s|"|$)/i.test(cmd)) return;
-    await new Promise((resolve) => {
-      try { execFile(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => resolve()); }
-      catch (_) { resolve(); }
-    });
+    if (!IS_WIN) {
+      // Linux /proc 与 macOS ps 都先核对 PGID = PID，才向这一已核实的自有进程组发送 SIGKILL。
+      if (Number(info.pgrp) !== pid) return;
+      signalOwnedGroupPGID(pid);
+    } else {
+      await new Promise((resolve) => {
+        try { execFile(TASKKILL, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => resolve()); }
+        catch (_) { resolve(); }
+      });
+    }
     for (let i = 0; i < 8 && (await tcpBusy(port)); i++) await new Promise((r) => setTimeout(r, 150));
   } catch (_) {}
 }
 
-async function spawnServe(order, token, rt) {
+async function spawnServe(order, token, rt, epoch) {
+  assertSettingsCurrent(epoch);
   await killStaleServe(rt);
+  assertSettingsCurrent(epoch);
   for (const port of order) {
+    assertSettingsCurrent(epoch);
     if (await tcpBusy(port)) continue;
     const bin = cliPath();
     const startedAt = Date.now();
@@ -1191,76 +1561,102 @@ async function spawnServe(order, token, rt) {
       windowsHide: true,
       detached: true,
     });
+    if (!IS_WIN && child && child.pid) child.bwPGID = child.pid;
     child.on('error', () => {});
     try { child.unref(); } catch (_) {}
     child.on('exit', () => {
+      child.bwExited = true;
       if (serve && serve.child === child) serve = null;
     });
-    if (await waitReady(port, token, 15000)) {
-      serve = { port, child, token };
-      writeRuntime({ port, pid: child.pid, exe: bin, startedAt, lastServe: Date.now() });
-      return port;
+    let handedOff = false;
+    try {
+      if (await waitReady(port, token, 15000)) {
+        assertSettingsCurrent(epoch);
+        serve = { port, child, token, epoch };
+        handedOff = true;
+        writeRuntime({ port, pid: child.pid, exe: bin, startedAt, lastServe: Date.now() });
+        return port;
+      }
+      assertSettingsCurrent(epoch);
+    } finally {
+      // 等待启动时设置已变更：此子进程尚未登记，必须连同其进程树一并回收。
+      if (!handedOff) killTree(child);
     }
-    killTree(child);
   }
   return 0;
 }
 
-async function ensureServe(force) {
-  if (!force && serve && serve.child && !serve.child.killed) return serve.port;
+function signalOwnedGroupPGID(pid) {
+  // 只能用于已确认属于插件的独立会话领队（POSIX 中 led independently 时 PGID = PID）。
+  try { process.kill(-pid, 'SIGKILL'); return true; } catch (_) { return false; }
+}
 
+async function ensureServe(force) {
+  const epoch = settingsEpoch;
+  assertSettingsCurrent(epoch);
+  if (!force && serve && serve.child && !serve.child.killed && serve.epoch === epoch) return serve.port;
   const rt = readRuntime();
   const order = [];
   if (rt.port && PORTS.indexOf(rt.port) >= 0) order.push(rt.port);
-  PORTS.forEach((x) => {
-    if (order.indexOf(x) < 0) order.push(x);
-  });
-
-  // 内存里有会话时，先看有没有活着的 serve（最理想：0 次 CLI 调用）
-  if (!force && session) {
+  PORTS.forEach((x) => { if (order.indexOf(x) < 0) order.push(x); });
+  if (!force && session && sessionEpoch === epoch) {
     for (const port of order) {
-      if (await waitReady(port, session, 500)) {
+      assertSettingsCurrent(epoch);
+      const ready = await waitReady(port, session, 500);
+      assertSettingsCurrent(epoch);
+      if (ready) {
         writeRuntime({ port });
-        serve = { port, child: serve ? serve.child : null, token: session };
+        serve = { port, child: serve ? serve.child : null, token: session, epoch };
         armIdle();
         return port;
       }
     }
-    const reused = await spawnServe(order, session, rt);
+    const reused = await spawnServe(order, session, rt, epoch);
     if (reused) {
+      assertSettingsCurrent(epoch);
       armIdle();
       return reused;
     }
     session = null;
     sessionAt = 0;
+    sessionEpoch = -1;
   }
-
-  const token = await unlock(force);
+  const token = await unlock(force, epoch);
+  assertSettingsCurrent(epoch);
   for (const port of order) {
-    if (await waitReady(port, token, 400)) {
+    assertSettingsCurrent(epoch);
+    const ready = await waitReady(port, token, 400);
+    assertSettingsCurrent(epoch);
+    if (ready) {
       writeRuntime({ port });
-      serve = { port, child: serve ? serve.child : null, token };
+      serve = { port, child: serve ? serve.child : null, token, epoch };
       armIdle();
       return port;
     }
   }
-  const port = await spawnServe(order, token, rt);
+  const port = await spawnServe(order, token, rt, epoch);
   if (port) {
+    assertSettingsCurrent(epoch);
     armIdle();
     return port;
   }
   throw new Error('bw serve 启动失败（端口都被占用）');
 }
 
+
 async function api(method, urlPath, body, retried) {
   armIdle();
+  const epoch = settingsEpoch;
   let port;
   let token;
   try {
     port = await ensureServe(false);
-    token = session || (await unlock());
+    assertSettingsCurrent(epoch);
+    token = session || (await unlock(false, epoch));
+    assertSettingsCurrent(epoch);
   } catch (e) {
-    if (retried) throw e;
+    if (retried || (e && e.nonRetryable)) throw e;
+    assertSettingsCurrent(epoch);
     stopServe();
     return api(method, urlPath, body, true);
   }
@@ -1268,14 +1664,17 @@ async function api(method, urlPath, body, retried) {
   try {
     r = await httpReq(port, method, urlPath, token, body);
   } catch (e) {
+    assertSettingsCurrent(epoch);
     if (retried) throw e;
     stopServe();
     return api(method, urlPath, body, true);
   }
+  assertSettingsCurrent(epoch);
   if (r.code === 401 || r.code === 403) {
     if (retried) throw new Error('鉴权失败（HTTP ' + r.code + '）');
     stopServe();
-    await unlock(true);
+    await unlock(true, epoch);
+    assertSettingsCurrent(epoch);
     return api(method, urlPath, body, true);
   }
   let parsed = null;
@@ -1283,7 +1682,8 @@ async function api(method, urlPath, body, retried) {
   const msg = parsed && parsed.message ? String(parsed.message) : '';
   if (parsed && parsed.success === false && /lock|unauthor|invalid|re-?auth|session/i.test(msg) && !retried) {
     stopServe();
-    await unlock(true);
+    await unlock(true, epoch);
+    assertSettingsCurrent(epoch);
     return api(method, urlPath, body, true);
   }
   if (r.code >= 400) throw new Error(msg || r.body || 'HTTP ' + r.code);
@@ -1358,8 +1758,8 @@ function certificateInfoAt(file) {
 }
 
 // 自动识别本机已有 CA：只读取插件自有目录、当前绑定或 NODE_EXTRA_CA_CERTS 指向的单个 CA 文件。
-// 自动识别只复制到插件托管的 trusted-ca.pem 并写入插件配置，不改 Windows 根证书库；
-// 手动「确认导入当前用户根证书」仍保留为显式操作。
+// 自动识别只复制到插件托管的 trusted-ca.pem 并写入插件配置，不修改系统信任库。
+// Windows 手动确认沿用当前用户 Root 导入；macOS/Linux 仅对插件 CLI 子进程与图标请求生效。
 function autoDetectCa() {
   const s = readSettings();
   if (s.caPath === MANAGED_CA_FILE && exists(MANAGED_CA_FILE)) {
@@ -1371,7 +1771,7 @@ function autoDetectCa() {
   const add = (p) => {
     const raw = typeof p === 'string' ? p.trim().replace(/^"+|"+$/g, '') : '';
     if (!raw || !path.isAbsolute(raw)) return;
-    const key = path.resolve(raw).toLowerCase();
+    const key = IS_WIN ? path.resolve(raw).toLowerCase() : path.resolve(raw);
     if (seen.has(key)) return;
     seen.add(key);
     candidates.push(raw);
@@ -1396,7 +1796,7 @@ function autoDetectCa() {
     const tmp = path.join(DATA_DIR, '.trusted-ca-auto-' + process.pid + '-' + crypto.randomBytes(6).toString('hex') + '.tmp');
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      if (path.resolve(candidate).toLowerCase() !== path.resolve(MANAGED_CA_FILE).toLowerCase()) {
+      if ((IS_WIN ? path.resolve(candidate).toLowerCase() : path.resolve(candidate)) !== (IS_WIN ? path.resolve(MANAGED_CA_FILE).toLowerCase() : path.resolve(MANAGED_CA_FILE))) {
         fs.writeFileSync(tmp, rec.x509.toString(), { encoding: 'utf8', mode: 0o600 });
         fs.renameSync(tmp, MANAGED_CA_FILE);
         try { fs.chmodSync(MANAGED_CA_FILE, 0o600); } catch (_) {}
@@ -1431,7 +1831,7 @@ async function autoConfigureInternal(runId) {
   }
   if (alive()) {
     if (!cli.ok) {
-      const message = cli.message || '未检测到本机可用的 bw.exe';
+      const message = cli.message || '未检测到本机可用的 ' + CLI_LABEL;
       updateAutoCli({
         status: 'failure', stage: 'failed', error: message,
         message: '自动识别失败：' + message,
@@ -1444,7 +1844,7 @@ async function autoConfigureInternal(runId) {
     autoConfigStatus.updatedAt = autoConfigStatus.finishedAt;
     autoConfigStatus.message = cli.ok
       ? '自动识别成功：已找到并校验可用的 Bitwarden CLI'
-      : '自动识别失败：未能找到通过签名与版本校验的 Bitwarden CLI';
+      : '自动识别失败：未能找到通过' + CLI_VERIFY_SUMMARY + '校验的 Bitwarden CLI';
   }
   return { ok: !!(ca.ok || cli.ok), ca, cli };
 }
@@ -1489,9 +1889,9 @@ const apiSurface = {
     const d = detectCli();
     const secret = s.secret || {};
     const encrypted = canEncrypt();
-    const storedMaster = isEncryptedBlob(secret.master);
-    const storedApi = isEncryptedBlob(secret.apiKey);
     const remember = !!s.rememberPassword && encrypted;
+    const storedMaster = remember && isEncryptedBlob(secret.master);
+    const storedApi = remember && isEncryptedBlob(secret.apiKey);
     return {
       serverUrl: s.serverUrl,
       email: s.email,
@@ -1513,6 +1913,15 @@ const apiSurface = {
       caInfo: s.caPath && exists(s.caPath) ? certificateInfoAt(s.caPath) : null,
       dataDir: DATA_DIR,
       downloadPage: DOWNLOAD_PAGE,
+      platform: PLATFORM,
+      platformLabel: PLATFORM_LABEL,
+      cliLabel: CLI_LABEL,
+      cliVerify: CLI_VERIFY_SUMMARY,
+      cliPublisher: CLI_PUBLISHER_LABEL,
+      cliPublisherVerified: IS_WIN || IS_MAC,
+      caSystemStore: IS_WIN,
+      caTrustLabel: CA_TRUST_LABEL,
+      credentialProtection: CREDENTIAL_PROTECTION_LABEL,
       credentialSessionOnly: lastCredentialFallback,
       configured: !!(s.serverUrl && s.email && (runtimePwd || (remember && storedMaster))),
     };
@@ -1552,17 +1961,15 @@ const apiSurface = {
   // 只能由 preload 打开原生文件对话框；验签 + --version 全通过后才写入 cliPath。
   async chooseCli() {
     try {
-      const picked = window.utools.showOpenDialog({
-        title: '选择 Bitwarden CLI 可执行文件（bw.exe）',
-        properties: ['openFile'],
-        filters: [{ name: 'Windows 可执行文件（bw.exe）', extensions: ['exe'] }],
-      });
+      const dialog = { title: '选择 Bitwarden CLI 原生可执行文件（' + CLI_LABEL + '）', properties: ['openFile'] };
+      if (IS_WIN) dialog.filters = [{ name: 'Windows 可执行文件（bw.exe）', extensions: ['exe'] }];
+      const picked = window.utools.showOpenDialog(dialog);
       const p = Array.isArray(picked) ? picked[0] : '';
       if (!p) return { ok: false, canceled: true };
       const verified = await verifyCliBinary(p);
       if (!verified.ok) return verified;
       saveSettingsInternal({ cliPath: verified.path, cliHash: verified.sha256 }, { allowCli: true });
-      return { ok: true, path: verified.path, version: verified.version, signer: verified.subject, sha256: verified.sha256 };
+      return { ok: true, path: verified.path, version: verified.version, signer: verified.subject, sha256: verified.sha256, publisherVerified: !!verified.publisherVerified };
     } catch (e) {
       return { ok: false, message: e.message || String(e) };
     }
@@ -1619,10 +2026,13 @@ const apiSurface = {
     const tmpPem = path.join(DATA_DIR, '.trusted-ca-' + tag + '.tmp');
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.writeFileSync(tmpDer, rec.raw, { mode: 0o600 });
       fs.writeFileSync(tmpPem, rec.x509.toString(), { encoding: 'utf8', mode: 0o600 });
-      // 使用绝对路径的系统 certutil，只导入 DER 临时副本到当前用户 Root；不接收任意脚本/参数。
-      await runFile(CERTUTIL, ['-user', '-addstore', '-f', 'Root', tmpDer], { timeout: 20000 });
+      if (IS_WIN) {
+        fs.writeFileSync(tmpDer, rec.raw, { mode: 0o600 });
+        // 仅 Windows 且经用户确认后，使用绝对路径的系统 certutil 导入 DER 应急副本到当前用户 Root。
+        await runFile(CERTUTIL, ['-user', '-addstore', '-f', 'Root', tmpDer], { timeout: 20000 });
+      }
+      // macOS/Linux 到此只保存插件托管 PEM：只影响本插件 CLI 子进程的 NODE_EXTRA_CA_CERTS 与图标请求。
       fs.renameSync(tmpPem, MANAGED_CA_FILE);
       try { fs.chmodSync(MANAGED_CA_FILE, 0o600); } catch (_) {}
       saveSettingsInternal({ caPath: MANAGED_CA_FILE }, { allowCa: true });
@@ -1630,8 +2040,10 @@ const apiSurface = {
       iconFail.clear();
       return {
         ok: true,
-        message: '已导入当前 Windows 用户（CurrentUser\\Root）的受信任根证书颁发机构。',
-        scope: 'CurrentUser\\Root',
+        message: IS_WIN
+          ? '已导入当前 Windows 用户（CurrentUser\\Root）的受信任根证书颁发机构。'
+          : '已保存到插件托管 CA，仅对本插件的 CLI 与图标请求生效；未修改系统信任库。',
+        scope: IS_WIN ? 'CurrentUser\\Root' : 'plugin-managed-pem',
         cert: rec.info,
       };
     } catch (e) {
@@ -1657,10 +2069,15 @@ const apiSurface = {
     const t0 = Date.now();
     try {
       if (override && typeof override === 'object') saveSettings(override);
+      const epoch = settingsEpoch;
       stopServe();
-      const token = await unlock(true);
+      const token = await unlock(true, epoch);
+      assertSettingsCurrent(epoch);
       const port = await ensureServe(false);
-      const st = unwrap(JSON.parse((await httpReq(port, 'GET', '/status', token)).body));
+      assertSettingsCurrent(epoch);
+      const raw = await httpReq(port, 'GET', '/status', token);
+      assertSettingsCurrent(epoch);
+      const st = unwrap(JSON.parse(raw.body));
       return { ok: true, ms: Date.now() - t0, status: st };
     } catch (e) {
       return { ok: false, ms: Date.now() - t0, message: e.message || String(e) };
@@ -1668,11 +2085,17 @@ const apiSurface = {
   },
 
   async status() {
-    await unlock();
+    const epoch = settingsEpoch;
     try {
+      await unlock(false, epoch);
       const port = await ensureServe(false);
-      return unwrap(JSON.parse((await httpReq(port, 'GET', '/status', session)).body));
+      assertSettingsCurrent(epoch);
+      const raw = await httpReq(port, 'GET', '/status', session);
+      assertSettingsCurrent(epoch);
+      return unwrap(JSON.parse(raw.body));
     } catch (e) {
+      if (epoch !== settingsEpoch) assertSettingsCurrent(epoch);
+      if (e && e.nonRetryable) throw e;
       return JSON.parse((await cli(['status', '--raw'])) || '{}');
     }
   },
