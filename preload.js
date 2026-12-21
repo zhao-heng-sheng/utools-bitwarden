@@ -99,10 +99,12 @@ try {
   }
 } catch (_) {}
 
+// 密码含中文、表情或首尾空白：Node 与 Windows PowerShell 之间只传 ASCII Base64，
+// 明文按 UTF-16LE 码元编码，不依赖控制台输入/输出的默认代码页或语言区域。
 const PS_PROTECT =
-  "$b=[Console]::In.ReadToEnd(); $s=ConvertTo-SecureString -String $b -AsPlainText -Force; ConvertFrom-SecureString -SecureString $s";
+  "$ErrorActionPreference='Stop'; $in=[Console]::In.ReadToEnd().Trim(); $text=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($in)); $s=ConvertTo-SecureString -String $text -AsPlainText -Force; try { [Console]::Out.Write((ConvertFrom-SecureString -SecureString $s)) } finally { $s.Dispose() }";
 const PS_UNPROTECT =
-  "$h=[Console]::In.ReadToEnd(); $s=ConvertTo-SecureString -String $h; $b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)";
+  "$ErrorActionPreference='Stop'; $h=[Console]::In.ReadToEnd().Trim(); $s=ConvertTo-SecureString -String $h; $b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { $plain=New-Object byte[] ($s.Length * 2); [Runtime.InteropServices.Marshal]::Copy($b, $plain, 0, $plain.Length); [Console]::Out.Write([Convert]::ToBase64String($plain)) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b); $s.Dispose() }";
 
 // Node 可能继承 PowerShell 7 的模块路径；Windows PowerShell 5.1 带着它会加载错版本模块。
 // 所有系统 PowerShell 子进程都清除该变量，让它使用自身的系统模块目录。
@@ -117,14 +119,22 @@ function powershellEnv(extra) {
 function dpapi(text, protect) {
   if (process.platform !== 'win32') return '';
   try {
+    // 加密方向输入 ASCII Base64，解密方向输出 ASCII Base64；中间数据同为当前用户 DPAPI 保护的密文。
+    // 不在此处对解密后的口令做 trim，首尾空格与换行也是凭据的一部分。
+    const input = protect ? Buffer.from(String(text), 'utf16le').toString('base64') : String(text);
     const out = execFileSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', protect ? PS_PROTECT : PS_UNPROTECT], {
-      input: text,
+      input,
       env: powershellEnv(),
       encoding: 'utf8',
       windowsHide: true,
       timeout: 20000,
     });
-    return (out || '').trim();
+    const encoded = String(out || '').trim();
+    if (protect) return /^(?:[0-9a-f]{2})+$/i.test(encoded) ? encoded : '';
+    if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return '';
+    const raw = Buffer.from(encoded, 'base64');
+    if (!raw.length || raw.length % 2 || raw.toString('base64') !== encoded) return '';
+    return raw.toString('utf16le');
   } catch (_) {
     return '';
   }
@@ -175,7 +185,8 @@ function unseal(blob) {
 function canEncrypt() {
   if (encryptProbe !== null) return encryptProbe;
   if (!SUPPORTED_PLATFORM || (IS_LINUX && !safeStorageUsable())) { encryptProbe = false; return false; }
-  const sample = 'utools-vault-encryption-probe-' + process.pid;
+  // 探针覆盖非 ASCII 与首尾空白，避免只验证英文数字而漏掉传输编码损坏。
+  const sample = 'utools-vault-加密探针-🔐-' + process.pid + ' ';
   const blob = seal(sample);
   encryptProbe = !!(blob && unseal(blob) === sample);
   return encryptProbe;
