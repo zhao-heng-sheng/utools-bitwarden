@@ -29,5 +29,7 @@ const state = {
   work: null,
   dirty: false,
   isNew: false,
+  // 非空表示当前仅显示系统加密快照的只读预览，等待实时联网核实替换。
+  preview: null,
+  lastCacheWrite: null,
 };
-

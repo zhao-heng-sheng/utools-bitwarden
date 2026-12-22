@@ -66,6 +66,7 @@ function showCtx(x, y, items) {
 }
 
 async function newFolder() {
+  if (previewWriteBlocked()) return;
   const name = await dialogBox('新建分组', { input: '', placeholder: '分组名', okLabel: '创建' });
   if (!name) return;
   try {
@@ -88,6 +89,7 @@ async function newFolder() {
 }
 
 async function renameFolder(id) {
+  if (previewWriteBlocked()) return;
   const f = state.folders.find((x) => x.id === id);
   if (!f) return;
   const name = await dialogBox('重命名分组', { input: f.name, okLabel: '保存' });
@@ -104,6 +106,7 @@ async function renameFolder(id) {
 }
 
 async function deleteFolder(id) {
+  if (previewWriteBlocked()) return;
   const f = state.folders.find((x) => x.id === id);
   if (!f) return;
   const n = state.items.filter((i) => i.folderId === id).length;
@@ -126,6 +129,7 @@ async function deleteFolder(id) {
 
 /* ---------- 拖动归类 ---------- */
 async function moveItemToFolder(id, folderId) {
+  if (previewWriteBlocked()) return;
   const item = state.items.find((x) => x.id === id);
   if (!item) return;
   const cur = item.folderId || '';

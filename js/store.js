@@ -74,6 +74,7 @@ function initSplitters() {
 
 /* ---------- 自动同步 ---------- */
 async function autoSync(prefix) {
+  if (previewWriteBlocked()) return '只读快照预览期间未同步';
   try {
     await window.vault.sync();
     return prefix ? prefix + ' · 已同步' : '已同步';
@@ -232,6 +233,7 @@ function moveItemBy(id, dir) {
 }
 
 async function toggleFavorite(item) {
+  if (previewWriteBlocked()) return;
   const next = !item.favorite;
   const t0 = Date.now();
   try {
@@ -255,6 +257,7 @@ function clearDropHint() {
 }
 
 async function deleteItemById(id) {
+  if (previewWriteBlocked()) return;
   const item = state.items.find((x) => x.id === id);
   if (!item) return;
   const ok = await dialogBox(`删除「${item.name || '未命名'}」？`, {
@@ -283,4 +286,3 @@ async function deleteItemById(id) {
     status('删除失败：' + (e.message || e), 'err');
   }
 }
-

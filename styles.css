@@ -519,3 +519,14 @@ select.grow { flex: 1 1 auto; min-width: 0; }
 .ca-kv { display: flex; gap: 6px; min-width: 0; line-height: 1.45; }
 .ca-k { color: var(--muted); flex: 0 0 auto; white-space: nowrap; }
 .ca-val { overflow-wrap: anywhere; word-break: break-word; min-width: 0; }
+/* 系统加密快照只读预览：明确标注旧快照与可操作性边界 */
+.listhead .preview-badge {
+  display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+  background: var(--gold-soft); color: var(--gold); font-size: 11px; font-weight: 600;
+}
+.preview-notice {
+  padding: 9px 11px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--gold-soft); color: var(--text-2); font-size: 12px; line-height: 1.6;
+}
+.preview-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); font-size: 12px; line-height: 1.65; }
+.preview-foot { color: var(--muted); font-size: 11px; padding: 4px 2px 12px; }

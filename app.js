@@ -51,12 +51,136 @@ function agoText(ts) {
   return Math.floor(d / 86400000) + ' 天前';
 }
 
+
+/* ---------- 系统加密快照：只读预览，等待实时核实 ---------- */
+function previewClock(ts) {
+  const d = new Date(ts);
+  if (isNaN(d)) return '未知时间';
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function previewConfigKey(s) {
+  if (!s) return '';
+  return [s.serverUrl, s.email, s.cliPath, s.cliHash, s.rememberPassword, s.caPath].map((v) => String(v == null ? '' : v)).join('\u0000');
+}
+function clearPreviewBadge() {
+  const b = document.getElementById('previewBadge');
+  if (b) b.remove();
+}
+function clearPreviewState() {
+  state.preview = null;
+  clearPreviewBadge();
+}
+function showSecurePreview() {
+  try {
+    if (typeof window.vault.readSecureCache !== 'function') return false;
+    const c = window.vault.readSecureCache();
+    if (!c || !c.ok) return false;
+    const items = Array.isArray(c.items) ? c.items.filter((i) => i && typeof i === 'object' && i.id && !i.deletedDate) : null;
+    if (!items) return false;
+    state.items = items;
+    invalidateBase();
+    state.folders = Array.isArray(c.folders) ? c.folders.filter((f) => f && typeof f === 'object' && f.id) : [];
+    applyFolderOrder();
+    state.trash = Array.isArray(c.trash) ? c.trash.filter((i) => i && typeof i === 'object' && i.id && i.deletedDate).sort((a, b) =>
+      (Date.parse(b.deletedDate) || 0) - (Date.parse(a.deletedDate) || 0) ||
+      String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN')) : [];
+    state.trashLoaded = true;
+    state.trashError = '';
+    state.trashView = false;
+    state.selId = null;
+    state.work = null;
+    state.dirty = false;
+    state.isNew = false;
+    state.preview = { savedAt: c.savedAt, configKey: previewConfigKey(window.vault.settings()) };
+    clearPreviewBadge();
+    const head = document.querySelector('.listhead');
+    if (head) {
+      const badge = el('span', 'preview-badge', '只读 · 系统加密快照预览');
+      badge.id = 'previewBadge';
+      badge.title = '快照保存于 ' + previewClock(c.savedAt) + '；正在联网核实，成功后替换为最新数据';
+      head.appendChild(badge);
+    }
+    clearDetail();
+    renderFilters();
+    renderList();
+    status('只读快照预览：保存于 ' + previewClock(c.savedAt) + '；正在联网核实并读取最新数据…', '');
+    return true;
+  } catch (_) {
+    clearPreviewState();
+    return false;
+  }
+}
+
+// 预览详情不挂任何输入控件、保存条或复制按钮，防止旧快照被误当作实时数据修改。
+function renderPreviewDetail(it) {
+  const box = $('#detail');
+  box.innerHTML = '';
+  const body = el('div', 'dbody');
+  box.appendChild(body);
+  const head = el('div', 'dhead');
+  head.appendChild(el('div', 'dtitle', it.name || '(未命名)'));
+  if (it.type && it.type !== 1) head.appendChild(el('span', 'badge', TYPE_NAME[it.type] || '未知'));
+  if (it.favorite) head.appendChild(el('span', 'badge gold', '★ 收藏'));
+  head.appendChild(el('span', 'badge', '只读快照'));
+  body.appendChild(head);
+  const saved = state.preview && state.preview.savedAt;
+  body.appendChild(el('div', 'preview-notice', '系统加密快照，保存于 ' + previewClock(saved) + '。内容可能已过期，仅供只读预览；联网核实成功后替换，失败会立即清空。'));
+  const s1 = section('条目摘要（只读）');
+  const meta = el('div', 'meta');
+  const add = (k, v) => {
+    if (v == null || v === '') return;
+    const row = el('div', 'metarow');
+    row.appendChild(el('span', 'k', k));
+    const val = String(v);
+    const n = el('span', 'v', val);
+    n.title = val.length > 200 ? val.slice(0, 200) + '…' : val;
+    row.appendChild(n);
+    row.appendChild(el('span'));
+    meta.appendChild(row);
+  };
+  add('标题', it.name);
+  add('类型', TYPE_NAME[it.type] || String(it.type || ''));
+  add('分组', folderName(it.folderId) || '未分组');
+  if (it.login) {
+    add('用户名', it.login.username);
+    add('网址', (it.login.uris || []).map((u) => u && u.uri).filter(Boolean).join('  ·  '));
+    add('密码', it.login.password ? '••••••••（预览不显示；联网核实后查看）' : '');
+  }
+  if (it.card) {
+    add('持卡人', it.card.cardholderName);
+    add('卡号', it.card.number ? '•••• ' + String(it.card.number).replace(/\s/g, '').slice(-4) : '');
+  }
+  if (it.identity) {
+    add('姓名', [it.identity.firstName, it.identity.lastName].filter(Boolean).join(' '));
+    add('邮箱', it.identity.email);
+  }
+  (Array.isArray(it.fields) ? it.fields : []).forEach((f) => {
+    if (!f) return;
+    add(f.name || '自定义字段', Number(f.type) === 1 && f.value ? '••••••••（隐藏）' : f.value);
+  });
+  s1.appendChild(meta);
+  body.appendChild(s1);
+  if (it.notes) {
+    const s2 = section('备注（只读）');
+    s2.appendChild(el('div', 'preview-text', String(it.notes)));
+    body.appendChild(s2);
+  }
+  body.appendChild(el('div', 'preview-foot', '没有写入任何改动。等待后台实时读取完成后，可查看完整字段并进行编辑。'));
+  box.scrollTop = 0;
+}
+
 async function boot() {
   applyTheme();
   initSplitters();
   focusSearch();
+  // 先展示系统安全存储中的旧快照（只读），不等待自动识别、CLI 解锁或本地服务启动。
+  if (typeof window.vault.readSecureCache === 'function') {
+    const s0 = window.vault.settings();
+    if (s0 && s0.cliExists && s0.configured) showSecurePreview();
+  }
   if (window.vault && typeof window.vault.autoConfigure === 'function') {
-    status('正在自动识别本机 CLI 与 CA…', '');
+    status(state.preview ? '只读快照预览中；正在自动识别本机 CLI 与 CA…' : '正在自动识别本机 CLI 与 CA…', '');
     let autoWatch = null;
     if (typeof window.vault.autoConfigureStatus === 'function') {
       const tick = () => {
@@ -77,16 +201,22 @@ async function boot() {
     }
     try {
       const a = window.vault.autoConfigureStatus && window.vault.autoConfigureStatus();
+      if (state.preview && previewConfigKey(window.vault.settings()) !== state.preview.configKey) {
+        clearPreviewState();
+        clearVaultView();
+      }
       if (a && !a.running && a.phase === 'failed') status(a.message || '自动识别失败，可在设置中重试或手动选择', 'err');
     } catch (_) {}
   }
   const s = window.vault.settings();
   if (!s.cliExists) {
+    if (state.preview) clearVaultView();
     status('未识别到可用的本机 Bitwarden CLI（' + ((window.vault.settings().cliLabel) || 'bw') + '），可按设置页提示重试自动识别或手动选择', 'err');
     openSettings(true);
     return;
   }
   if (!s.configured) {
+    if (state.preview) clearVaultView();
     status('先完成连接设置', '');
     openSettings(true);
     return;
@@ -95,32 +225,41 @@ async function boot() {
 }
 
 async function reload(initial) {
-  if (!initial || !state.items.length) status('正在解锁并读取…');
+  const fromPreview = !!state.preview;
+  if (fromPreview) status('只读快照预览中；正在联网核实并读取最新数据…', '');
+  else if (!initial || !state.items.length) status('正在解锁并读取…');
   const t0 = Date.now();
   try {
     const data = await window.vault.listAll();
-    state.items = (data.items || []).filter((i) => !i.deletedDate);
-    invalidateBase();
-    state.folders = data.folders || [];
-    applyFolderOrder();
+    const liveItems = (data.items || []).filter((i) => !i.deletedDate);
+    const liveFolders = data.folders || [];
 
     // 回收站单独读取，失败不能伪装成空回收站，也不能影响正常条目的使用
-    let trashProblem = '';
+    let liveTrash = [];
+    let liveTrashLoaded = false;
+    let liveTrashError = '';
     try {
       const tr = await window.vault.listTrash();
       if (!tr || !Array.isArray(tr.items)) throw new Error('回收站列表格式异常');
-      state.trash = tr.items
+      liveTrash = tr.items
         .filter((i) => i && i.id && i.deletedDate)
         .sort((a, b) => (Date.parse(b.deletedDate) || 0) - (Date.parse(a.deletedDate) || 0) ||
           String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
-      state.trashLoaded = true;
-      state.trashError = '';
+      liveTrashLoaded = true;
     } catch (e) {
-      state.trash = [];
-      state.trashLoaded = false;
-      state.trashError = (e && e.message) || String(e);
-      trashProblem = state.trashError;
+      liveTrashError = (e && e.message) || String(e);
     }
+    // 在实时正常条目与回收站结果都到达前，继续保留带标记的只读预览并阻止写操作；
+    // 两者到齐后一次性替换界面。回收站失败仍提交实时正常条目，但明确报错且不写快照。
+    clearPreviewState();
+    state.items = liveItems;
+    invalidateBase();
+    state.folders = liveFolders;
+    applyFolderOrder();
+    state.trash = liveTrash;
+    state.trashLoaded = liveTrashLoaded;
+    state.trashError = liveTrashError;
+    const trashProblem = liveTrashError;
 
     if (trashProblem) status(`已载入 ${state.items.length} 条；回收站读取失败：${trashProblem}`, 'err');
     else status(`已载入 ${state.items.length} 条 · 回收站 ${state.trash.length} 条 · ${state.folders.length} 个分组 · ${Date.now() - t0} ms`, 'ok');
@@ -145,9 +284,25 @@ async function reload(initial) {
       if (still) selectItem(state.selId, true);
       else clearDetail();
     }
+    if (!trashProblem && typeof window.vault.storeSecureCache === 'function') {
+      try {
+        state.lastCacheWrite = window.vault.storeSecureCache();
+        if (!state.lastCacheWrite || !state.lastCacheWrite.ok) {
+          status('最新数据已载入；系统加密快照未保存：' + ((state.lastCacheWrite && state.lastCacheWrite.reason) || 'unknown'), 'err');
+        }
+      } catch (_) {
+        state.lastCacheWrite = { ok: false, reason: 'exception' };
+      }
+    }
     return { ok: true, trashOk: !trashProblem };
   } catch (e) {
-    status('读取失败：' + (e.message || e), 'err');
+    if (state.preview) {
+      try { if (window.vault.forgetSecureCache) window.vault.forgetSecureCache(); } catch (_) {}
+      clearVaultView();
+      status('实时读取失败，已清除系统加密快照预览：' + (e.message || e), 'err');
+    } else {
+      status('读取失败：' + (e.message || e), 'err');
+    }
     return { ok: false, trashOk: false, error: (e && e.message) || String(e) };
   }
 }
@@ -451,7 +606,7 @@ function bindListEvents(box) {
   });
 
   box.addEventListener('dragstart', (ev) => {
-    if (state.trashView) {
+    if (state.trashView || state.preview) {
       ev.preventDefault();
       return;
     }
@@ -514,6 +669,10 @@ function bindListEvents(box) {
 
   box.addEventListener('contextmenu', (ev) => {
     ev.preventDefault();
+    if (state.preview) {
+      showCtx(ev.clientX, ev.clientY, [{ label: '只读快照预览：等待联网核实，期间不可复制或修改', disabled: true }]);
+      return;
+    }
     const row = rowOf(ev);
     if (state.trashView) {
       if (!row) {
@@ -761,6 +920,7 @@ function clearDetail() {
 
 // 主进程空闲 / 退后台自动锁定时，除了销毁 serve 和内存凭据，还必须清掉界面已渲染的条目。
 function clearVaultView() {
+  clearPreviewState();
   clearTimeout(searchTimer);
   state.items = [];
   state.trash = [];
@@ -792,7 +952,7 @@ function clearVaultView() {
 
 /* 切换条目前把未保存的修改静默写回并同步，避免“改了没保存就切走” */
 function flushPending() {
-  if (state.trashView) return;
+  if (state.preview || state.trashView) return;
   if (!state.dirty || state.isNew || !state.work || !state.selId) return;
   const prev = deepCopy(state.work);
   state.dirty = false;
@@ -925,7 +1085,8 @@ function renderTrashDetail(it) {
   const btn = el('button', 'btn primary with-icon');
   btn.id = 'trashRestore';
   btn.type = 'button';
-  btn.disabled = !!state.restoringId;
+  btn.disabled = !!state.restoringId || !!state.preview;
+  btn.title = state.preview ? '只读快照预览期间不能恢复；联网核实后可用' : '';
   btn.appendChild(uiIcon('restore'));
   btn.appendChild(el('span', null, state.restoringId ? '正在恢复…' : '恢复到密码库'));
   btn.onclick = () => restoreTrashItem(it.id);
@@ -970,6 +1131,7 @@ async function enterTrash() {
 }
 
 async function restoreTrashItem(id) {
+  if (previewWriteBlocked()) return;
   if (state.restoringId) return;
   if (!state.trashView) return;
   const item = state.trash.find((x) => x.id === id);
@@ -1146,6 +1308,7 @@ function syncDetailScrollbar() {
 
 function renderDetail() {
   const it = state.work;
+  if (state.preview) { renderPreviewDetail(it); return; }
   const box = $('#detail');
   box.innerHTML = '';
   // 滚动区与底部操作条分离：操作条永远贴在窗口底部
@@ -1434,6 +1597,7 @@ function renderDetail() {
 
 /* ---------- 保存 ---------- */
 async function save() {
+  if (previewWriteBlocked()) return;
   if (state.trashView) {
     status('回收站中的条目为只读，请先恢复到密码库', 'err');
     return;
@@ -1475,6 +1639,7 @@ function blankItem(type) {
 
 /* Electron 不支持 window.prompt，改为在右栏直接编辑一条草稿再创建 */
 function createNew() {
+  if (previewWriteBlocked()) return;
   // 新建属于正常密码库，若正在看回收站则先退出只读视图
   if (state.trashView) {
     state.trashView = false;
@@ -1501,6 +1666,7 @@ function createNew() {
 }
 
 async function createSave(it) {
+  if (previewWriteBlocked()) return;
   if (!it.name || !it.name.trim()) {
     status('标题不能为空', 'err');
     const first = $('#detail input');
@@ -1701,6 +1867,7 @@ const btnSync = $('#btnSync');
 btnSync.insertBefore(uiIcon('refresh'), btnSync.firstChild);
 btnSync.setAttribute('aria-label', '从服务端同步');
 btnSync.onclick = async () => {
+  if (previewWriteBlocked()) return;
   status('正在同步…');
   const t0 = Date.now();
   try {

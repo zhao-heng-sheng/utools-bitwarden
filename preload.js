@@ -38,6 +38,10 @@ const DATA_DIR = path.join(HOME, '.utools-vault');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const LEGACY_CACHE_FILE = path.join(DATA_DIR, 'cache.json');
 const RUNTIME_FILE = path.join(DATA_DIR, 'runtime.json');
+const SECURE_CACHE_FILE = path.join(DATA_DIR, 'vault-cache.enc.json');
+const SECURE_CACHE_KEY_FILE = path.join(DATA_DIR, 'vault-cache.key.json');
+const SECURE_CACHE_VERSION = 1;
+const SECURE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const MANAGED_CA_FILE = path.join(DATA_DIR, 'trusted-ca.pem');
 const SYSTEM_ROOT = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
 const POWERSHELL = path.join(SYSTEM_ROOT, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -73,6 +77,12 @@ let lastCredentialFallback = false;
 let settingsEpoch = 0; // 每次成功保存设置递增，防止异步解锁误用已变更的目标服务端
 let unlockQueue = Promise.resolve(); // 同一时刻只允许一条校验→登录→解锁链路操作 CLI
 let pendingCa = null; // { id, raw, x509, info, selectedAt }
+let secureCacheKeyMem = null; // 仅本次进程持有；只用于 AES-GCM 快照，OS 封装副本单独落盘
+let liveCacheAll = null; // 最近一次 listAll 成功后待提交的条目/分组（仅内存）
+let liveCacheTrash = null; // 最近一次 listTrash 成功后待提交的回收站（仅内存）
+let secureCacheGeneration = 0; // 锁定、设置变更、写操作、缓存失效均递增，使在途列表不能回填旧快照
+let secureAllToken = 0; // 仅接受最新发起的 listAll，防止较早请求晚到覆盖新暂存区
+let secureTrashToken = 0; // 仅接受最新发起的 listTrash
 let autoConfigPromise = null;
 let autoConfigRun = 0;
 let autoConfigStatus = {
@@ -193,6 +203,237 @@ function canEncrypt() {
 }
 
 /* ---------------- 配置 ---------------- */
+/* ---------------- 系统保护的加密快照 ----------------
+ * 仅当用户已启用“记住主密码”、且本机系统加密可用时才写入磁盘。
+ * 数据用随机 AES-256-GCM 密钥加密；该密钥只以 OS 保护（safeStorage / Windows DPAPI）封装。
+ * 快照绑定设置中的服务端、账号、CLI 路径与哈希、已加密主密码密文；绝不写明文、会话 token 或主密码。
+ * 读取只作为标注时间的“旧快照预览”；调用方必须在实时读取失败或锁定时清除预览。
+ */
+function secureCacheDropKeyMemory() {
+  if (secureCacheKeyMem) {
+    try { secureCacheKeyMem.fill(0); } catch (_) {}
+    secureCacheKeyMem = null;
+  }
+}
+
+function secureCacheRemoveFile(file) {
+  try { fs.rmSync(file, { force: true }); } catch (_) {}
+}
+
+function secureCacheInvalidate(opts) {
+  const o = opts || {};
+  secureCacheGeneration += 1;
+  liveCacheAll = null;
+  liveCacheTrash = null;
+  // 磁盘上只存在认证密文与 OS 封装密钥；清除快照后旧数据不再可读。
+  secureCacheRemoveFile(SECURE_CACHE_FILE);
+  if (o.removeKey) {
+    secureCacheDropKeyMemory();
+    secureCacheRemoveFile(SECURE_CACHE_KEY_FILE);
+  }
+}
+
+function secureCacheIdentity(s) {
+  if (!SUPPORTED_PLATFORM || !s || !s.rememberPassword || !s.serverUrl || !s.email || !s.cliPath) return null;
+  if (!/^[a-f0-9]{64}$/i.test(String(s.cliHash || ''))) return null;
+  const blob = s.secret && s.secret.master;
+  if (!isEncryptedBlob(blob)) return null;
+  if (blob.enc === 'dpapi' && !IS_WIN) return null;
+  if (blob.enc === 'safe-storage' && !safeStorageUsable()) return null;
+  const credentialDigest = crypto.createHash('sha256')
+    .update(blob.enc + '\0' + blob.data, 'utf8').digest('hex');
+  // 内存中保留完整绑定元组；磁盘头只保存不可逆绑定摘要，不写邮箱、地址、路径或密文摘要。
+  const tuple = [SECURE_CACHE_VERSION, String(s.serverUrl), String(s.email), String(s.cliPath), String(s.cliHash).toLowerCase(), credentialDigest];
+  const binding = crypto.createHash('sha256')
+    .update('utools-bitwarden/secure-cache-identity/v1\0' + JSON.stringify(tuple), 'utf8').digest('hex');
+  return { v: SECURE_CACHE_VERSION, binding };
+}
+
+function secureCacheSameIdentity(a, b) {
+  return !!(a && b && a.v === SECURE_CACHE_VERSION && a.binding === b.binding);
+}
+
+function secureCacheHeaderValid(h) {
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return false;
+  if (h.v !== SECURE_CACHE_VERSION || h.alg !== 'aes-256-gcm') return false;
+  if (!Number.isSafeInteger(h.savedAt) || h.savedAt <= 0 || h.savedAt > Date.now() + 24 * 3600 * 1000) return false;
+  const id = h.identity;
+  if (!id || typeof id !== 'object' || Array.isArray(id) || id.v !== SECURE_CACHE_VERSION) return false;
+  if (Object.keys(id).length !== 2 || !/^[a-f0-9]{64}$/.test(String(id.binding || ''))) return false;
+  return true;
+}
+
+// 不直接信任磁盘 JSON 的键顺序：从已校验的固定字段重建 AAD。
+function secureCacheAad(header) {
+  return Buffer.from(JSON.stringify({
+    v: SECURE_CACHE_VERSION,
+    alg: 'aes-256-gcm',
+    savedAt: header.savedAt,
+    identity: { v: SECURE_CACHE_VERSION, binding: header.identity.binding },
+  }), 'utf8');
+}
+
+function secureCacheWriteAtomic(file, body) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
+  try {
+    fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    try { fs.chmodSync(tmp, 0o600); } catch (_) {}
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch (_) {}
+  } catch (e) {
+    secureCacheRemoveFile(tmp);
+    throw e;
+  }
+}
+
+function secureCacheKeyAllowed(blob) {
+  if (!isEncryptedBlob(blob)) return false;
+  if (blob.enc === 'dpapi') return IS_WIN;
+  if (blob.enc === 'safe-storage') return safeStorageUsable();
+  return false;
+}
+
+function secureCacheLoadKey(create) {
+  if (secureCacheKeyMem) return secureCacheKeyMem;
+  const hadFile = exists(SECURE_CACHE_KEY_FILE);
+  if (hadFile) {
+    try {
+      const obj = JSON.parse(fs.readFileSync(SECURE_CACHE_KEY_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      if (!obj || obj.v !== SECURE_CACHE_VERSION || !secureCacheKeyAllowed(obj.wrapped)) throw new Error('bad wrapped key');
+      const text = unseal(obj.wrapped);
+      if (!/^[A-Za-z0-9_-]{43}$/.test(text)) throw new Error('bad key encoding');
+      const key = Buffer.from(text, 'base64url');
+      if (key.length !== 32 || key.toString('base64url') !== text) { try { key.fill(0); } catch (_) {} throw new Error('bad key length'); }
+      secureCacheKeyMem = key;
+      return key;
+    } catch (_) {
+      // 封装密钥损坏、跨平台/跨用户/密钥环不可用：同时删除密钥与快照，不尝试绕过系统保护。
+      secureCacheDropKeyMemory();
+      secureCacheRemoveFile(SECURE_CACHE_KEY_FILE);
+      secureCacheRemoveFile(SECURE_CACHE_FILE);
+      if (!create) return null;
+    }
+  }
+  if (!create) return null;
+  const key = crypto.randomBytes(32);
+  const text = key.toString('base64url');
+  const wrapped = seal(text);
+  if (!wrapped || !secureCacheKeyAllowed(wrapped) || unseal(wrapped) !== text) {
+    try { key.fill(0); } catch (_) {}
+    return null;
+  }
+  try {
+    secureCacheWriteAtomic(SECURE_CACHE_KEY_FILE, JSON.stringify({ v: SECURE_CACHE_VERSION, wrapped }));
+  } catch (_) {
+    try { key.fill(0); } catch (_) {}
+    return null;
+  }
+  secureCacheKeyMem = key;
+  return key;
+}
+
+function secureCacheWrite(s) {
+  if (!canEncrypt()) return null;
+  const identity = secureCacheIdentity(s);
+  if (!identity) return null;
+  const all = liveCacheAll;
+  const trash = liveCacheTrash;
+  if (!all || !trash || all.epoch !== settingsEpoch || trash.epoch !== settingsEpoch) return null;
+  const key = secureCacheLoadKey(true);
+  if (!key) return null;
+  const savedAt = Date.now();
+  const header = { v: SECURE_CACHE_VERSION, alg: 'aes-256-gcm', savedAt, identity: { v: identity.v, binding: identity.binding } }; // only domain-separated digest
+  const iv = crypto.randomBytes(12);
+  const plain = Buffer.from(JSON.stringify({
+    schema: SECURE_CACHE_VERSION,
+    savedAt,
+    items: all.items,
+    folders: all.folders,
+    trash: trash.items,
+  }), 'utf8');
+  try {
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(secureCacheAad(header));
+    const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const body = JSON.stringify({
+      header,
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      data: encrypted.toString('base64'),
+    });
+    if (Buffer.byteLength(body, 'utf8') > SECURE_CACHE_MAX_BYTES) throw new Error('cache too large');
+    secureCacheWriteAtomic(SECURE_CACHE_FILE, body);
+    return { ok: true, savedAt, bytes: encrypted.length };
+  } catch (_) {
+    // 写入/序列化失败不能留下半套密文或孤立封装密钥。
+    secureCacheInvalidate({ removeKey: true });
+    return null;
+  } finally {
+    try { plain.fill(0); } catch (_) {}
+  }
+}
+
+function secureCacheDecodeB64(text, expectedLen) {
+  if (typeof text !== 'string' || !text) return null;
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) return null;
+  const raw = Buffer.from(text, 'base64');
+  if (expectedLen !== undefined && raw.length !== expectedLen) return null;
+  if (raw.toString('base64') !== text) return null;
+  return raw;
+}
+
+function secureCacheReadObject() {
+  const s = readSettings();
+  const identity = secureCacheIdentity(s);
+  if (!identity) {
+    secureCacheInvalidate({ removeKey: true });
+    return { ok: false, reason: 'unavailable' };
+  }
+  if (!exists(SECURE_CACHE_FILE)) {
+    // 无快照时不留无主密钥；正常写快照时会生成成对文件。
+      secureCacheDropKeyMemory();
+      secureCacheRemoveFile(SECURE_CACHE_KEY_FILE);
+      return { ok: false, reason: 'empty' };
+  }
+  try {
+    const st = fs.statSync(SECURE_CACHE_FILE);
+    if (!st.isFile() || st.size <= 0 || st.size > SECURE_CACHE_MAX_BYTES) throw new Error('bad cache size');
+    const obj = JSON.parse(fs.readFileSync(SECURE_CACHE_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !secureCacheHeaderValid(obj.header)) throw new Error('bad header');
+    if (!secureCacheSameIdentity(obj.header.identity, identity)) {
+      secureCacheInvalidate({ removeKey: true });
+      return { ok: false, reason: 'identity' };
+    }
+    const iv = secureCacheDecodeB64(obj.iv, 12);
+    const tag = secureCacheDecodeB64(obj.tag, 16);
+    const data = secureCacheDecodeB64(obj.data);
+    if (!iv || !tag || !data || !data.length) throw new Error('bad envelope');
+    const key = secureCacheLoadKey(false);
+    if (!key) throw new Error('missing key');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(secureCacheAad(obj.header));
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(data), decipher.final()]);
+    try {
+      const payload = JSON.parse(plain.toString('utf8'));
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+          payload.schema !== SECURE_CACHE_VERSION || payload.savedAt !== obj.header.savedAt ||
+          !Array.isArray(payload.items) || !Array.isArray(payload.folders) || !Array.isArray(payload.trash)) {
+        throw new Error('bad payload');
+      }
+      return { ok: true, savedAt: obj.header.savedAt, items: payload.items, folders: payload.folders, trash: payload.trash };
+    } finally {
+      try { plain.fill(0); } catch (_) {}
+    }
+  } catch (_) {
+    secureCacheInvalidate({ removeKey: true });
+    return { ok: false, reason: 'invalid' };
+  }
+}
+
+
 
 const DEFAULTS = {
   serverUrl: '',
@@ -358,6 +599,10 @@ function stopServe() {
 }
 
 function clearRuntimeSecrets() {
+  secureCacheDropKeyMemory();
+  secureCacheGeneration += 1;
+  liveCacheAll = null;
+  liveCacheTrash = null;
   runtimePwd = '';
   runtimeApiKey = '';
   pendingCa = null;
@@ -464,6 +709,8 @@ function saveSettingsInternal(patch, opts) {
   else delete next.secret;
   writeSettingsFile(next);
   settingsEpoch += 1;
+  // 地址、账号、CLI/CA 或“记住主密码”任一保存变更后，旧快照一律作废（包括封装密钥）。
+  secureCacheInvalidate({ removeKey: true });
   writeRuntime({ lastServer: '', lastUnlock: 0 });
   stopServe();
   return next;
@@ -1128,16 +1375,18 @@ function armIdle() {
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
     idleTimer = null;
-    lockNow().catch(() => {});
+    lockNow({ keepSecureCache: true }).catch(() => {});
   }, IDLE_LOCK_MS);
   if (idleTimer.unref) idleTimer.unref();
 }
 
-async function lockNow() {
+async function lockNow(opts) {
   stopServe();
   if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
   if (outTimer) { clearTimeout(outTimer); outTimer = null; }
   clearRuntimeSecrets();
+  // 显式锁定清除磁盘快照；自动空闲/退后台只清内存与界面，保留系统保护密文供下次安全预览。
+  if (!(opts && opts.keepSecureCache)) secureCacheInvalidate({ removeKey: true });
   for (const cb of lockListeners) {
     try { cb(); } catch (_) {}
   }
@@ -1954,6 +2203,44 @@ const apiSurface = {
     return snapshotAutoConfig();
   },
 
+  // 只读当前用户系统保护下的加密快照；返回的明文仅交给界面标明“预览”并等待实时复核。
+  readSecureCache() {
+    const t0 = Date.now();
+    try {
+      const r = secureCacheReadObject();
+      return Object.assign({ ms: Date.now() - t0 }, r);
+    } catch (_) {
+      secureCacheInvalidate({ removeKey: true });
+      return { ok: false, reason: 'invalid', ms: Date.now() - t0 };
+    }
+  },
+
+  // 供界面在实时读取失败或退出预览时清除系统保护下的旧快照与内存密钥；不返回任何数据。
+  forgetSecureCache() {
+    secureCacheInvalidate({ removeKey: true });
+    return { ok: true };
+  },
+
+  // 仅在最近一次 listAll 与 listTrash 均实时成功且设置未变时，原子写入经过认证的加密快照。
+  storeSecureCache() {
+    const t0 = Date.now();
+    try {
+      if (!liveCacheAll || !liveCacheTrash || liveCacheAll.epoch !== settingsEpoch || liveCacheTrash.epoch !== settingsEpoch ||
+          liveCacheAll.generation !== secureCacheGeneration || liveCacheTrash.generation !== secureCacheGeneration) {
+        return { ok: false, reason: 'not-ready', ms: Date.now() - t0 };
+      }
+      const r = secureCacheWrite(readSettings());
+      if (!r) {
+        secureCacheInvalidate({ removeKey: true });
+        return { ok: false, reason: 'failed', ms: Date.now() - t0 };
+      }
+      return { ok: true, savedAt: r.savedAt, bytes: r.bytes, ms: Date.now() - t0 };
+    } catch (_) {
+      secureCacheInvalidate({ removeKey: true });
+      return { ok: false, reason: 'failed', ms: Date.now() - t0 };
+    }
+  },
+
   // 列表里的网站图标：返回 { url: dataURL, retry }；取不到 url 为空字符串
   async iconFor(host) {
     try {
@@ -2113,21 +2400,45 @@ const apiSurface = {
 
   async listAll() {
     const t0 = Date.now();
-    const items = unwrap(await api('GET', '/list/object/items')) || [];
-    const folders = unwrap(await api('GET', '/list/object/folders')) || [];
-    return { items, folders, ms: Date.now() - t0 };
+    const epoch = settingsEpoch;
+    const generation = secureCacheGeneration;
+    const token = ++secureAllToken;
+    liveCacheAll = null;
+    liveCacheTrash = null;
+    try {
+      const items = unwrap(await api('GET', '/list/object/items')) || [];
+      const folders = unwrap(await api('GET', '/list/object/folders')) || [];
+      if (epoch === settingsEpoch && generation === secureCacheGeneration && token === secureAllToken && Array.isArray(items) && Array.isArray(folders)) {
+        liveCacheAll = { epoch, generation, items, folders };
+      }
+      return { items, folders, ms: Date.now() - t0 };
+    } catch (e) {
+      secureCacheInvalidate({ removeKey: true });
+      throw e;
+    }
   },
 
   // 回收站只从服务端实时读取，不能混入正常条目列表
   async listTrash() {
     const t0 = Date.now();
-    const ret = unwrap(await api('GET', '/list/object/items?trash=true'));
-    if (!Array.isArray(ret)) throw new Error('回收站列表格式异常');
-    return { items: ret, ms: Date.now() - t0 };
+    const epoch = settingsEpoch;
+    const generation = secureCacheGeneration;
+    const token = ++secureTrashToken;
+    liveCacheTrash = null;
+    try {
+      const ret = unwrap(await api('GET', '/list/object/items?trash=true'));
+      if (!Array.isArray(ret)) throw new Error('回收站列表格式异常');
+      if (epoch === settingsEpoch && generation === secureCacheGeneration && token === secureTrashToken) liveCacheTrash = { epoch, generation, items: ret };
+      return { items: ret, ms: Date.now() - t0 };
+    } catch (e) {
+      secureCacheInvalidate({ removeKey: true });
+      throw e;
+    }
   },
 
   async restoreItem(id) {
     if (!id) throw new Error('缺少要恢复的条目 ID');
+    secureCacheInvalidate({ removeKey: true });
     // bw serve 的恢复路由是 POST /restore/:object/:id（不是 PUT）；成功时只返回 { success: true }
     await api('POST', '/restore/item/' + encodeURIComponent(id));
     return { ok: true };
@@ -2143,39 +2454,46 @@ const apiSurface = {
     }
     const body = cleanJsonValue(item, 0);
     if (!body) throw new Error('条目数据格式异常');
+    secureCacheInvalidate({ removeKey: true });
     const ret = unwrap(await api('PUT', '/object/item/' + encodeURIComponent(item.id), body));
     return { ok: true, item: ret };
   },
 
   async createItem(obj) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('条目数据格式异常');
+    secureCacheInvalidate({ removeKey: true });
     const body = cleanJsonValue(obj, 0);
     const ret = unwrap(await api('POST', '/object/item', body));
     return { ok: true, item: ret, id: ret && ret.id };
   },
 
   async removeItem(id) {
+    secureCacheInvalidate({ removeKey: true });
     unwrap(await api('DELETE', '/object/item/' + encodeURIComponent(id)));
     return { ok: true };
   },
 
   /* ---- 分组（folder）增删改 ---- */
   async createFolder(name) {
+    secureCacheInvalidate({ removeKey: true });
     const ret = unwrap(await api('POST', '/object/folder', { name: String(name) }));
     return { ok: true, folder: ret, id: ret && ret.id };
   },
 
   async renameFolder(id, name) {
+    secureCacheInvalidate({ removeKey: true });
     const ret = unwrap(await api('PUT', '/object/folder/' + encodeURIComponent(id), { name: String(name) }));
     return { ok: true, folder: ret };
   },
 
   async removeFolder(id) {
+    secureCacheInvalidate({ removeKey: true });
     unwrap(await api('DELETE', '/object/folder/' + encodeURIComponent(id)));
     return { ok: true };
   },
 
   async sync() {
+    secureCacheInvalidate({ removeKey: true });
     unwrap(await api('POST', '/sync'));
     return { ok: true };
   },
@@ -2195,7 +2513,7 @@ try {
   if (window.utools && window.utools.onPluginOut) {
     window.utools.onPluginOut(() => {
       if (outTimer) clearTimeout(outTimer);
-      outTimer = setTimeout(() => { outTimer = null; lockNow().catch(() => {}); }, OUT_GRACE_MS);
+      outTimer = setTimeout(() => { outTimer = null; lockNow({ keepSecureCache: true }).catch(() => {}); }, OUT_GRACE_MS);
       if (outTimer.unref) outTimer.unref();
     });
   }

@@ -28,6 +28,13 @@ function status(text, kind) {
   s.textContent = text;
   s.className = kind === 'err' ? 'err' : kind === 'ok' ? 'ok' : '';
 }
+// 快照预览绝不能触发保存、收藏、移动、删除、创建、同步等写操作。
+function previewWriteBlocked() {
+  if (!state.preview) return false;
+  status('当前是系统加密快照的只读预览，尚未联网核实；请等待实时读取完成。', '');
+  return true;
+}
+
 function copy(text, what) {
   if (!text) return;
   window.utools.copyText(String(text));
@@ -36,4 +43,3 @@ function copy(text, what) {
 function deepCopy(o) {
   return JSON.parse(JSON.stringify(o));
 }
-
